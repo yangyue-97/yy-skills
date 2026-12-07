@@ -1,0 +1,48 @@
+---
+manifest:
+  version: "1.0"
+  name: "每日天气报告"
+  description: "MVP 示例模板"
+datasources:
+  - id: weather
+    type: http
+    config:
+      url: "https://api.open-meteo.com/v1/forecast"
+      params:
+        latitude: 39.9
+        longitude: 116.4
+        current: "temperature_2m,wind_speed_10m"
+      timeout_seconds: 10
+    response_mapping:
+      temp: { path: "$.current.temperature_2m", transform: "number" }
+      wind: { path: "$.current.wind_speed_10m", transform: "number" }
+actions:
+  on_complete:
+    - type: save
+      config:
+        public: true
+    - type: email
+      config:
+        to: "me@example.com"
+        subject: "天气播报"
+  on_failure:
+    - type: email
+      config:
+        to: "me@example.com"
+        subject: "天气任务失败"
+env:
+  API_KEY: ""
+---
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>天气报告</title>
+  </head>
+  <body>
+    <h1>实时天气</h1>
+    <p>温度：{{ weather.temp }} °C</p>
+    <p>风速：{{ weather.wind }} km/h</p>
+    <p>生成时间：{{ _generated_at }}</p>
+  </body>
+</html>

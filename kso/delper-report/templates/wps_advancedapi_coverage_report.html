@@ -1,0 +1,534 @@
+﻿---
+manifest:
+  version: "1.0"
+  name: "WPS 高级 API 覆盖率日报"
+  description: "昨日 cpp_plugin / v8_jsapi KPI + 近7天 dt×call_kind 明细"
+
+datasources:
+  - id: coverage_yesterday_kind
+    type: mcp
+    config:
+      url: "http://delper-api.wps.cn/service/ams/mcp"
+      headers:
+        X-Api-Key: "{{ env.DASHBOARD_API_KEY }}"
+        Cookie: "{{ env.DASHBOARD_COOKIE }}"
+      tool_name: "execute_raw_sql"
+      tool_arguments:
+        datasource: "ks_starrocks_k8s"
+        sql: |
+          SELECT
+            a.`call_kind`,
+            COUNT(*) AS pv,
+            SUM(CASE WHEN a.`has_apiex` = '1' THEN 1 ELSE 0 END) AS api_count,
+            ROUND(
+              SUM(CASE WHEN a.`has_apiex` = '1' THEN 1 ELSE 0 END) * 1.0
+              /
+              NULLIF(
+                SUM(SUM(CASE WHEN a.`call_kind` IN ('v8_jsapi', 'cpp_plugin') THEN 1 ELSE 0 END)) OVER(),
+                0
+              ),
+              4
+            ) AS daily_coverage
+          FROM (
+              SELECT dt, `call_kind`, `_account_id`, `has_apiex`, `source`
+              FROM hive.dw_wps_pc_wpsoffice.wps_advancedapi_coverage
+              WHERE dt = '$[yyyy-MM-dd-1]'
+                AND `app_type` = 'WPS'
+                AND _ip NOT IN (
+                  '27.18.155.154', '27.18.155.155', '27.18.155.156', '27.18.155.157', '27.18.155.158',
+                  '34.96.206.70', '36.112.24.5', '43.129.229.115', '43.154.32.186', '43.154.190.16',
+                  '58.48.170.242', '61.183.69.254', '65.255.35.205', '94.74.125.61', '113.106.106.3',
+                  '113.106.106.226', '113.106.106.227', '113.106.106.228', '113.106.106.229', '113.106.106.230',
+                  '113.106.106.231', '117.71.59.200', '119.8.96.165', '119.28.182.221', '120.238.68.121',
+                  '124.14.224.5', '124.65.96.102', '124.156.108.193', '124.156.155.95', '124.193.142.2',
+                  '124.200.186.61', '124.200.186.62', '129.227.134.55', '172.81.120.156', '172.81.126.173',
+                  '180.87.170.72', '180.87.170.75', '182.160.5.196', '192.169.96.216',
+                  '183.63.124.162', '183.63.124.163', '183.63.124.164', '183.63.124.165', '183.63.124.166',
+                  '183.94.56.163', '183.94.56.164', '183.94.56.165', '183.94.56.166', '183.94.56.167',
+                  '183.94.56.168', '183.94.56.169', '183.94.56.170', '183.94.56.171', '183.94.56.172',
+                  '183.94.56.173', '183.94.56.174', '183.94.56.175', '183.94.56.176', '183.94.56.177', '183.94.56.178',
+                  '119.96.72.193', '119.96.72.194', '119.96.72.195', '119.96.72.196', '119.96.72.198',
+                  '119.96.72.199', '119.96.72.200', '119.96.72.201', '119.96.72.202', '119.96.72.203',
+                  '119.96.72.204', '119.96.72.205', '119.96.72.206', '119.96.72.210', '119.96.72.214'
+                )
+              UNION ALL
+              SELECT dt, 'cpp_plugin' AS `call_kind`, `_account_id`, '1' AS `has_apiex`, `source`
+              FROM hive.dw_wps_pc_wpsoffice.wps_advancedapi_coverage
+              WHERE dt = '$[yyyy-MM-dd-1]'
+                AND `call_kind` = 'cpp_plugin'
+                AND `command` IN (
+                      'kwpsjsrunner',
+                      'knewdoc',
+                      'everythingsearchcli',
+                      'browsercli',
+                      'wpsheadlessjscli'
+                    )
+                AND _ip NOT IN (
+                  '27.18.155.154', '27.18.155.155', '27.18.155.156', '27.18.155.157', '27.18.155.158',
+                  '34.96.206.70', '36.112.24.5', '43.129.229.115', '43.154.32.186', '43.154.190.16',
+                  '58.48.170.242', '61.183.69.254', '65.255.35.205', '94.74.125.61', '113.106.106.3',
+                  '113.106.106.226', '113.106.106.227', '113.106.106.228', '113.106.106.229', '113.106.106.230',
+                  '113.106.106.231', '117.71.59.200', '119.8.96.165', '119.28.182.221', '120.238.68.121',
+                  '124.14.224.5', '124.65.96.102', '124.156.108.193', '124.156.155.95', '124.193.142.2',
+                  '124.200.186.61', '124.200.186.62', '129.227.134.55', '172.81.120.156', '172.81.126.173',
+                  '180.87.170.72', '180.87.170.75', '182.160.5.196', '192.169.96.216',
+                  '183.63.124.162', '183.63.124.163', '183.63.124.164', '183.63.124.165', '183.63.124.166',
+                  '183.94.56.163', '183.94.56.164', '183.94.56.165', '183.94.56.166', '183.94.56.167',
+                  '183.94.56.168', '183.94.56.169', '183.94.56.170', '183.94.56.171', '183.94.56.172',
+                  '183.94.56.173', '183.94.56.174', '183.94.56.175', '183.94.56.176', '183.94.56.177', '183.94.56.178',
+                  '119.96.72.193', '119.96.72.194', '119.96.72.195', '119.96.72.196', '119.96.72.198',
+                  '119.96.72.199', '119.96.72.200', '119.96.72.201', '119.96.72.202', '119.96.72.203',
+                  '119.96.72.204', '119.96.72.205', '119.96.72.206', '119.96.72.210', '119.96.72.214'
+                )
+          ) a
+          GROUP BY a.`call_kind`
+          ORDER BY a.`call_kind`
+    response_mapping:
+      rows: { path: "$.tableResult.rows" }
+    mock:
+      rows:
+        - { call_kind: "cpp_plugin", pv: 460, api_count: 460, daily_coverage: 0.3866 }
+        - { call_kind: "v8_jsapi", pv: 730, api_count: 102, daily_coverage: 0.0857 }
+
+  - id: coverage_detail
+    type: mcp
+    config:
+      url: "http://delper-api.wps.cn/service/ams/mcp"
+      headers:
+        X-Api-Key: "{{ env.DASHBOARD_API_KEY }}"
+        Cookie: "{{ env.DASHBOARD_COOKIE }}"
+      tool_name: "execute_raw_sql"
+      tool_arguments:
+        datasource: "ks_starrocks_k8s"
+        sql: |
+          SELECT
+            a.dt,
+            a.`call_kind`,
+            GROUP_CONCAT(DISTINCT a.`source`) AS source_list,
+            COUNT(*) AS pv,
+            COUNT(DISTINCT a.`_account_id`) AS uv,
+            SUM(CASE WHEN a.`has_apiex` = '1' THEN 1 ELSE 0 END) AS api_count,
+            ROUND(
+              SUM(CASE WHEN a.`has_apiex` = '1' THEN 1 ELSE 0 END) * 1.0
+              /
+              NULLIF(
+                SUM(SUM(CASE WHEN a.`call_kind` IN ('v8_jsapi', 'cpp_plugin') THEN 1 ELSE 0 END)) OVER(PARTITION BY a.dt),
+                0
+              ),
+              4
+            ) AS daily_coverage
+          FROM (
+              SELECT dt, `call_kind`, `_account_id`, `has_apiex`, `source`
+              FROM hive.dw_wps_pc_wpsoffice.wps_advancedapi_coverage
+              WHERE dt >= '$[yyyy-MM-dd-7]'
+                AND dt <= '$[yyyy-MM-dd-1]'
+                AND `app_type` = 'WPS'
+                AND _ip NOT IN (
+                  '27.18.155.154', '27.18.155.155', '27.18.155.156', '27.18.155.157', '27.18.155.158',
+                  '34.96.206.70', '36.112.24.5', '43.129.229.115', '43.154.32.186', '43.154.190.16',
+                  '58.48.170.242', '61.183.69.254', '65.255.35.205', '94.74.125.61', '113.106.106.3',
+                  '113.106.106.226', '113.106.106.227', '113.106.106.228', '113.106.106.229', '113.106.106.230',
+                  '113.106.106.231', '117.71.59.200', '119.8.96.165', '119.28.182.221', '120.238.68.121',
+                  '124.14.224.5', '124.65.96.102', '124.156.108.193', '124.156.155.95', '124.193.142.2',
+                  '124.200.186.61', '124.200.186.62', '129.227.134.55', '172.81.120.156', '172.81.126.173',
+                  '180.87.170.72', '180.87.170.75', '182.160.5.196', '192.169.96.216',
+                  '183.63.124.162', '183.63.124.163', '183.63.124.164', '183.63.124.165', '183.63.124.166',
+                  '183.94.56.163', '183.94.56.164', '183.94.56.165', '183.94.56.166', '183.94.56.167',
+                  '183.94.56.168', '183.94.56.169', '183.94.56.170', '183.94.56.171', '183.94.56.172',
+                  '183.94.56.173', '183.94.56.174', '183.94.56.175', '183.94.56.176', '183.94.56.177', '183.94.56.178',
+                  '119.96.72.193', '119.96.72.194', '119.96.72.195', '119.96.72.196', '119.96.72.198',
+                  '119.96.72.199', '119.96.72.200', '119.96.72.201', '119.96.72.202', '119.96.72.203',
+                  '119.96.72.204', '119.96.72.205', '119.96.72.206', '119.96.72.210', '119.96.72.214'
+                )
+              UNION ALL
+              SELECT dt, 'cpp_plugin' AS `call_kind`, `_account_id`, '1' AS `has_apiex`, `source`
+              FROM hive.dw_wps_pc_wpsoffice.wps_advancedapi_coverage
+              WHERE dt >= '$[yyyy-MM-dd-7]'
+                AND dt <= '$[yyyy-MM-dd-1]'
+                AND `call_kind` = 'cpp_plugin'
+                AND `command` IN (
+                      'kwpsjsrunner',
+                      'knewdoc',
+                      'everythingsearchcli',
+                      'browsercli',
+                      'wpsheadlessjscli'
+                    )
+                AND _ip NOT IN (
+                  '27.18.155.154', '27.18.155.155', '27.18.155.156', '27.18.155.157', '27.18.155.158',
+                  '34.96.206.70', '36.112.24.5', '43.129.229.115', '43.154.32.186', '43.154.190.16',
+                  '58.48.170.242', '61.183.69.254', '65.255.35.205', '94.74.125.61', '113.106.106.3',
+                  '113.106.106.226', '113.106.106.227', '113.106.106.228', '113.106.106.229', '113.106.106.230',
+                  '113.106.106.231', '117.71.59.200', '119.8.96.165', '119.28.182.221', '120.238.68.121',
+                  '124.14.224.5', '124.65.96.102', '124.156.108.193', '124.156.155.95', '124.193.142.2',
+                  '124.200.186.61', '124.200.186.62', '129.227.134.55', '172.81.120.156', '172.81.126.173',
+                  '180.87.170.72', '180.87.170.75', '182.160.5.196', '192.169.96.216',
+                  '183.63.124.162', '183.63.124.163', '183.63.124.164', '183.63.124.165', '183.63.124.166',
+                  '183.94.56.163', '183.94.56.164', '183.94.56.165', '183.94.56.166', '183.94.56.167',
+                  '183.94.56.168', '183.94.56.169', '183.94.56.170', '183.94.56.171', '183.94.56.172',
+                  '183.94.56.173', '183.94.56.174', '183.94.56.175', '183.94.56.176', '183.94.56.177', '183.94.56.178',
+                  '119.96.72.193', '119.96.72.194', '119.96.72.195', '119.96.72.196', '119.96.72.198',
+                  '119.96.72.199', '119.96.72.200', '119.96.72.201', '119.96.72.202', '119.96.72.203',
+                  '119.96.72.204', '119.96.72.205', '119.96.72.206', '119.96.72.210', '119.96.72.214'
+                )
+          ) a
+          GROUP BY a.dt, a.`call_kind`
+          ORDER BY a.dt, a.`call_kind`
+    response_mapping:
+      rows: { path: "$.tableResult.rows" }
+    mock:
+      rows:
+        - { dt: "2026-09-13", call_kind: "cpp_plugin", source_list: "knewdoc,everythingsearchcli", pv: 143, uv: 25, api_count: 143, daily_coverage: 0.3972 }
+        - { dt: "2026-09-13", call_kind: "v8_jsapi", source_list: "modifyRangeLineSpacing,getRevisionsCount", pv: 217, uv: 37, api_count: 14, daily_coverage: 0.0389 }
+        - { dt: "2026-09-14", call_kind: "cpp_plugin", source_list: "browsercli,knewdoc", pv: 460, uv: 68, api_count: 460, daily_coverage: 0.3866 }
+        - { dt: "2026-09-14", call_kind: "v8_jsapi", source_list: "getAllShapesInfo,insertTextBox", pv: 730, uv: 116, api_count: 102, daily_coverage: 0.0857 }
+
+actions:
+  on_complete:
+    - type: save
+      config:
+        public: true
+
+env:
+  DASHBOARD_API_KEY: ""
+  DASHBOARD_COOKIE: ""
+---
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>WPS 高级 API 覆盖率日报</title>
+<style>
+:root {
+  --bg: #eef2f8;
+  --ink: #1a2332;
+  --muted: #5c6b7f;
+  --line: #d8e0ea;
+  --banner: linear-gradient(135deg, #1e3a5f 0%, #2563eb 100%);
+  --card: #ffffff;
+  --cpp: #f59e0b;
+  --v8: #2563eb;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: ui-sans-serif, "PingFang SC", "Microsoft YaHei", sans-serif;
+  background: var(--bg);
+  color: var(--ink);
+  font-size: 14px;
+  line-height: 1.5;
+}
+.page { max-width: 1080px; margin: 0 auto; padding: 0 1rem 2rem; }
+.banner {
+  margin: 0 -1rem 1.25rem;
+  padding: 1.5rem 1.25rem 1.35rem;
+  background: var(--banner);
+  color: #fff;
+  border-radius: 0 0 16px 16px;
+}
+.banner h1 { margin: 0 0 .4rem; font-size: 1.35rem; font-weight: 800; }
+.banner .meta { font-size: .82rem; opacity: .88; }
+.kind-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+}
+.kind-card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  overflow: hidden;
+  box-shadow: 0 4px 18px rgba(26, 35, 50, .06);
+}
+.kind-head {
+  padding: .75rem 1rem;
+  font-weight: 700;
+  font-size: .9rem;
+  color: #fff;
+}
+.kind-head.cpp { background: var(--cpp); }
+.kind-head.v8 { background: var(--v8); }
+.metric-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: .5rem;
+  padding: 1rem;
+}
+.metric {
+  text-align: center;
+  padding: .65rem .35rem;
+  border-radius: 10px;
+  background: #f8fafc;
+  border: 1px solid var(--line);
+}
+.metric-label { font-size: .72rem; color: var(--muted); margin-bottom: .3rem; }
+.metric-value {
+  font-size: 1.45rem;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+.note {
+  margin-top: 1rem;
+  padding: .7rem .9rem;
+  font-size: .75rem;
+  color: var(--muted);
+  background: rgba(255,255,255,.75);
+  border-left: 3px solid #2563eb;
+  border-radius: 0 8px 8px 0;
+}
+section h2 {
+  font-size: .95rem;
+  margin: 1.5rem 0 .75rem;
+  padding-bottom: .35rem;
+  border-bottom: 2px solid rgba(37, 99, 235, .15);
+}
+.panel {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: .85rem;
+}
+.table-scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+table.data { width: 100%; border-collapse: collapse; font-size: .8rem; min-width: 720px; }
+table.data th, table.data td {
+  border: 1px solid var(--line);
+  padding: .45rem .55rem;
+  text-align: left;
+  vertical-align: top;
+}
+table.data th { background: rgba(37, 99, 235, .08); color: var(--muted); font-weight: 650; white-space: nowrap; }
+table.data td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+table.data td.source { max-width: 220px; word-break: break-all; font-size: .75rem; color: var(--muted); }
+.tag {
+  display: inline-block;
+  padding: .1rem .45rem;
+  border-radius: 999px;
+  background: rgba(37, 99, 235, .1);
+  color: #2563eb;
+  font-size: .72rem;
+  font-weight: 600;
+}
+.tag.cpp { background: rgba(245, 158, 11, .15); color: #b45309; }
+.chart-sub { margin: 0 0 .65rem; font-size: .75rem; color: var(--muted); }
+.trend-chart {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 260px;
+}
+.chart-axis { stroke: var(--line); stroke-width: 1; }
+.chart-grid { stroke: #e8edf4; stroke-width: 1; }
+.chart-line { fill: none; stroke: #2563eb; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; }
+.chart-dot { fill: #2563eb; stroke: #fff; stroke-width: 2; }
+.chart-label { font-size: 11px; fill: var(--muted); text-anchor: middle; }
+.chart-val { font-size: 10px; fill: #2563eb; text-anchor: middle; font-weight: 600; }
+.chart-y-label { font-size: 10px; fill: var(--muted); text-anchor: end; }
+.appendix-caliber {
+  margin: 1.5rem 0 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-size: 13px;
+  background: var(--card);
+}
+.appendix-caliber > summary {
+  cursor: pointer;
+  padding: 10px 14px;
+  font-weight: 700;
+  color: #2563eb;
+}
+.appendix-gen-note { padding: 0 14px 8px; color: var(--muted); font-size: 12px; }
+.vt-engine-badge {
+  margin: 1.25rem 0 .5rem;
+  text-align: center;
+  font-size: 12px;
+  color: var(--muted);
+}
+@media (max-width: 640px) {
+  .kind-grid { grid-template-columns: 1fr; }
+  .metric-value { font-size: 1.2rem; }
+}
+</style>
+</head>
+<body>
+
+{% macro pct_ratio(v) -%}
+{%- if v is none -%}—{%- else -%}{{ (v * 100) | numfmt(":,.2f") }}%{%- endif -%}
+{%- endmacro %}
+
+{% set kind_rows = coverage_yesterday_kind.rows if coverage_yesterday_kind and coverage_yesterday_kind.rows else [] %}
+{% set detail_rows = coverage_detail.rows if coverage_detail and coverage_detail.rows else [] %}
+{% set cpp_ns = namespace(pv=none, api_count=none, daily_coverage=none) %}
+{% set v8_ns = namespace(pv=none, api_count=none, daily_coverage=none) %}
+{% for r in kind_rows %}
+  {% if r.call_kind == 'cpp_plugin' %}
+    {% set cpp_ns.pv = r.pv %}
+    {% set cpp_ns.api_count = r.api_count %}
+    {% set cpp_ns.daily_coverage = r.daily_coverage %}
+  {% endif %}
+  {% if r.call_kind == 'v8_jsapi' %}
+    {% set v8_ns.pv = r.pv %}
+    {% set v8_ns.api_count = r.api_count %}
+    {% set v8_ns.daily_coverage = r.daily_coverage %}
+  {% endif %}
+{% endfor %}
+
+{% set chart_dates = [] %}
+{% for r in detail_rows %}
+  {% if r.dt and r.dt not in chart_dates %}
+    {% if chart_dates.append(r.dt) %}{% endif %}
+  {% endif %}
+{% endfor %}
+{% set chart_dates = chart_dates | sort %}
+{% set chart_max = namespace(v=0.0) %}
+{% for dt in chart_dates %}
+  {% set day_ns = namespace(sum=0.0) %}
+  {% for r in detail_rows %}
+    {% if r.dt == dt and r.call_kind in ['cpp_plugin', 'v8_jsapi'] %}
+      {% set day_ns.sum = day_ns.sum + ((r.daily_coverage or 0) | float) %}
+    {% endif %}
+  {% endfor %}
+  {% if day_ns.sum > chart_max.v %}
+    {% set chart_max.v = day_ns.sum %}
+  {% endif %}
+{% endfor %}
+{% if chart_max.v < 0.01 %}
+  {% set chart_max.v = 1.0 %}
+{% endif %}
+
+<div class="page">
+  <div class="banner">
+    <h1>WPS 高级 API 覆盖率日报</h1>
+    <div class="meta">统计日期：昨日（T-1） · 生成时间：{{ _generated_at }}</div>
+  </div>
+
+  <div class="kind-grid">
+    <div class="kind-card">
+      <div class="kind-head cpp">cpp_plugin</div>
+      <div class="metric-grid">
+        <div class="metric">
+          <div class="metric-label">PV</div>
+          <div class="metric-value">{{ cpp_ns.pv | numfmt if cpp_ns.pv is not none else "—" }}</div>
+        </div>
+        <div class="metric">
+          <div class="metric-label">api_count</div>
+          <div class="metric-value">{{ cpp_ns.api_count | numfmt if cpp_ns.api_count is not none else "—" }}</div>
+        </div>
+        <div class="metric">
+          <div class="metric-label">daily_coverage</div>
+          <div class="metric-value">{{ pct_ratio(cpp_ns.daily_coverage) }}</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="kind-card">
+      <div class="kind-head v8">v8_jsapi</div>
+      <div class="metric-grid">
+        <div class="metric">
+          <div class="metric-label">PV</div>
+          <div class="metric-value">{{ v8_ns.pv | numfmt if v8_ns.pv is not none else "—" }}</div>
+        </div>
+        <div class="metric">
+          <div class="metric-label">api_count</div>
+          <div class="metric-value">{{ v8_ns.api_count | numfmt if v8_ns.api_count is not none else "—" }}</div>
+        </div>
+        <div class="metric">
+          <div class="metric-label">daily_coverage</div>
+          <div class="metric-value">{{ pct_ratio(v8_ns.daily_coverage) }}</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <p class="note">daily_coverage = 该 call_kind 的 api_count / 当日 (v8_jsapi + cpp_plugin) 总 PV。口径与原 SQL 一致，已排除测试 IP。</p>
+
+  <section>
+    <h2>近 7 天整体覆盖率趋势</h2>
+    <div class="panel">
+      <p class="chart-sub">每日合计 = cpp_plugin daily_coverage + v8_jsapi daily_coverage（即当日整体 API 覆盖率）</p>
+      {% if chart_dates %}
+      <svg class="trend-chart" viewBox="0 0 720 240" role="img" aria-label="近7天整体覆盖率折线图">
+        <line class="chart-axis" x1="56" y1="24" x2="56" y2="188"></line>
+        <line class="chart-axis" x1="56" y1="188" x2="700" y2="188"></line>
+        {% for i in range(5) %}
+          {% set gy = 24 + i * 41 %}
+          <line class="chart-grid" x1="56" y1="{{ gy }}" x2="700" y2="{{ gy }}"></line>
+          {% set gv = chart_max.v * (4 - i) / 4 %}
+          <text class="chart-y-label" x="50" y="{{ gy + 4 }}">{{ (gv * 100) | numfmt(":,.1f") }}%</text>
+        {% endfor %}
+        {% set ns_pts = namespace(items=[]) %}
+        {% for dt in chart_dates %}
+          {% set day_ns = namespace(sum=0.0) %}
+          {% for r in detail_rows %}
+            {% if r.dt == dt and r.call_kind in ['cpp_plugin', 'v8_jsapi'] %}
+              {% set day_ns.sum = day_ns.sum + ((r.daily_coverage or 0) | float) %}
+            {% endif %}
+          {% endfor %}
+          {% set idx = loop.index0 %}
+          {% set cnt = chart_dates | length %}
+          {% set x = 56 + (idx * (644 / (cnt - 1 if cnt > 1 else 1))) %}
+          {% set y = 188 - (day_ns.sum / chart_max.v * 164) %}
+          {% if ns_pts.items.append({'dt': dt, 'x': x, 'y': y, 'val': day_ns.sum}) %}{% endif %}
+        {% endfor %}
+        {% if ns_pts.items | length > 1 %}
+        <polyline class="chart-line" points="{% for p in ns_pts.items %}{{ p.x | round(1) }},{{ p.y | round(1) }} {% endfor %}"></polyline>
+        {% endif %}
+        {% for p in ns_pts.items %}
+          <circle class="chart-dot" cx="{{ p.x | round(1) }}" cy="{{ p.y | round(1) }}" r="4.5"></circle>
+          <text class="chart-val" x="{{ p.x | round(1) }}" y="{{ (p.y - 10) | round(1) }}">{{ (p.val * 100) | numfmt(":,.2f") }}%</text>
+          <text class="chart-label" x="{{ p.x | round(1) }}" y="208">{{ p.dt[-5:] if p.dt else "" }}</text>
+        {% endfor %}
+      </svg>
+      {% else %}
+      <p class="chart-sub">暂无趋势数据</p>
+      {% endif %}
+    </div>
+  </section>
+
+  <section>
+    <h2>近 7 天明细（dt × call_kind）</h2>
+    <div class="panel table-scroll">
+      <table class="data">
+        <thead>
+          <tr>
+            <th>日期</th>
+            <th>call_kind</th>
+            <th>source_list</th>
+            <th>PV</th>
+            <th>UV</th>
+            <th>api_count</th>
+            <th>daily_coverage</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% if detail_rows %}
+            {% for r in detail_rows %}
+            <tr>
+              <td>{{ r.dt or "—" }}</td>
+              <td>
+                <span class="tag {% if r.call_kind == 'cpp_plugin' %}cpp{% endif %}">{{ r.call_kind or "—" }}</span>
+              </td>
+              <td class="source">{{ r.source_list or "—" }}</td>
+              <td class="num">{{ r.pv | numfmt if r.pv is not none else "—" }}</td>
+              <td class="num">{{ r.uv | numfmt if r.uv is not none else "—" }}</td>
+              <td class="num">{{ r.api_count | numfmt if r.api_count is not none else "—" }}</td>
+              <td class="num">{{ pct_ratio(r.daily_coverage) }}</td>
+            </tr>
+            {% endfor %}
+          {% else %}
+            <tr><td colspan="7">暂无数据</td></tr>
+          {% endif %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <details class="appendix-caliber">
+    <summary>口径明细（点击展开）</summary>
+    <p class="appendix-gen-note">生成于 {{ _generated_at }}。<code>coverage_yesterday_kind</code>（昨日 KPI）+ <code>coverage_detail</code>（近 7 天 T-7~T-1 明细）· delper-ams · ks_starrocks_k8s。</p>
+  </details>
+
+  <div class="vt-engine-badge">本页面由 delper-report 模板引擎生成</div>
+</div>
+</body>
+</html>

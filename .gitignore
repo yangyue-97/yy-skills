@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+*.pyo
+kso/skill-zip-publish/bin/skills.zip

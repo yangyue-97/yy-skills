@@ -1,0 +1,11 @@
+# kos-exam-rootcause 依赖
+# Python 3.10+（用到 `Path | None` 类型注解与 f-string 嵌套）
+openpyxl>=3.1        # 明细 xlsx / 得分矩阵
+lxml>=4.9            # ooxml 解析（analysis/scripts 间接依赖）
+
+# 非 pip 依赖（仓库/环境自带，缺了会局部降级，见 SKILL.md「依赖与降级」）：
+#   <repo>/analysis/scripts/{ooxml_doc,ooxml_eval,validate_eval,rule_compare,answers,paths}.py
+#   <repo>/analysis/data/rubric.json                    ← 首选规则源（含 or_block）
+#   <repo>/.../scoring_xml_cache/<paper>/Qxx.json       ← 备选规则源（扁平 rules）
+#   ~/.dsh/skills/fetch-trace-cli/scripts/trace_fetch.py + KSO JWT（拉 trace 时才需要）
+#   内网可达 gitee 答卷地址（下载答卷时才需要）

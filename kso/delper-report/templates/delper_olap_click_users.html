@@ -1,0 +1,61 @@
+---
+manifest:
+  version: "1.0"
+  name: "得谱点击用户数日报（delper-olap）"
+  description: "通过 delper-olap(AMS) 语义层查询得谱点击用户数"
+datasources:
+  - id: dep_click_users
+    type: http
+    config:
+      # 这里接你的 delper-olap 网关（或你封装的中间 API）
+      # 建议该 API 内部调用 delper-ams.execute_event_analytics
+      url: "http://127.0.0.1:8787/delper-olap/click-users"
+      method: "POST"
+      headers:
+        Content-Type: "application/json"
+      # 注意：eventCode 不能猜，需先用 search_metadata 确认后替换
+      # 你可以直接把这段 payload 传给你自己的中间层
+      body:
+        projectId: 1
+        queryName: "得谱点击用户数"
+        subjectTypeCode: 1
+        metrics:
+          - displayName: "得谱点击用户数"
+            sourceCode: "REPLACE_WITH_EVENT_CODE"
+            fieldCode: "TOTAL_USERS"
+            metricType: "TOTAL_USERS"
+        timeRange:
+          startDate: "2026-04-24"
+          endDate: "2026-04-24"
+          timeGranularity: "DAY"
+    response_mapping:
+      click_users: { path: "$.data.rows.0.得谱点击用户数", transform: "number" }
+      start_date: { path: "$.data.startDate", transform: "string" }
+      end_date: { path: "$.data.endDate", transform: "string" }
+actions:
+  on_complete:
+    - type: save
+      config:
+        public: true
+    - type: webhook
+      config:
+        url: "http://127.0.0.1:8000/demo/webhook"
+  on_failure:
+    - type: webhook
+      config:
+        url: "http://127.0.0.1:8000/demo/webhook"
+env: {}
+---
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>得谱点击用户数</title>
+  </head>
+  <body>
+    <h1>得谱点击用户数日报</h1>
+    <p>统计区间：{{ dep_click_users.start_date }} ~ {{ dep_click_users.end_date }}</p>
+    <p>得谱点击用户数：{{ dep_click_users.click_users }}</p>
+    <p>生成时间：{{ _generated_at }}</p>
+  </body>
+</html>

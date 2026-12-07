@@ -1,0 +1,29 @@
+---
+manifest:
+  version: "1.0"
+  name: "SQLite 指标报告"
+datasources:
+  - id: metrics
+    type: db
+    config:
+      driver: sqlite
+      database: "data/demo.db"
+      query: "select name, val from metrics limit 1"
+    response_mapping:
+      metric_name: { path: "$.rows.0.name", transform: "string" }
+      metric_value: { path: "$.rows.0.val", transform: "number" }
+actions:
+  on_complete:
+    - type: save
+      config:
+        public: true
+---
+<!doctype html>
+<html lang="zh-CN">
+  <head><meta charset="UTF-8" /><title>DB 报告</title></head>
+  <body>
+    <h1>{{ metrics.metric_name }}</h1>
+    <p>值：{{ metrics.metric_value }}</p>
+    <p>生成时间：{{ _generated_at }}</p>
+  </body>
+</html>

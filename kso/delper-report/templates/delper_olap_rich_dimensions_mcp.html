@@ -1,0 +1,210 @@
+---
+manifest:
+  version: "1.0"
+  name: "得谱点击多维分析大屏（MCP+SQL）"
+  description: "使用 delper-olap execute_raw_sql 拉取总览、平台、国家、功能维度"
+datasources:
+  - id: summary
+    type: mcp
+    config:
+      url: "http://delper-api.wps.cn/service/ams/mcp"
+      headers:
+        X-Api-Key: "{{ env.DASHBOARD_API_KEY }}"
+        Cookie: "{{ env.DASHBOARD_COOKIE }}"
+      tool_name: "execute_raw_sql"
+      tool_arguments:
+        datasource: "ks_starrocks_k8s"
+        sql: |
+          SELECT
+            COUNT(*) AS click_count,
+            COUNT(DISTINCT account_id) AS click_users,
+            COUNT(DISTINCT device_id) AS click_devices
+          FROM hive.edw_ai.dwd_ai_funcclick_i_d
+          WHERE dt = '2026-04-24'
+    response_mapping:
+      click_count: { path: "$.tableResult.rows.0.click_count", transform: "number" }
+      click_users: { path: "$.tableResult.rows.0.click_users", transform: "number" }
+      click_devices: { path: "$.tableResult.rows.0.click_devices", transform: "number" }
+  - id: by_platform
+    type: mcp
+    config:
+      url: "http://delper-api.wps.cn/service/ams/mcp"
+      headers:
+        X-Api-Key: "{{ env.DASHBOARD_API_KEY }}"
+        Cookie: "{{ env.DASHBOARD_COOKIE }}"
+      tool_name: "execute_raw_sql"
+      tool_arguments:
+        datasource: "ks_starrocks_k8s"
+        sql: |
+          SELECT platform, COUNT(*) AS click_count
+          FROM hive.edw_ai.dwd_ai_funcclick_i_d
+          WHERE dt = '2026-04-24'
+          GROUP BY platform
+          ORDER BY click_count DESC
+          LIMIT 8
+    response_mapping:
+      rows: { path: "$.tableResult.rows" }
+  - id: by_country
+    type: mcp
+    config:
+      url: "http://delper-api.wps.cn/service/ams/mcp"
+      headers:
+        X-Api-Key: "{{ env.DASHBOARD_API_KEY }}"
+        Cookie: "{{ env.DASHBOARD_COOKIE }}"
+      tool_name: "execute_raw_sql"
+      tool_arguments:
+        datasource: "ks_starrocks_k8s"
+        sql: |
+          SELECT country, COUNT(*) AS click_count
+          FROM hive.edw_ai.dwd_ai_funcclick_i_d
+          WHERE dt = '2026-04-24'
+          GROUP BY country
+          ORDER BY click_count DESC
+          LIMIT 8
+    response_mapping:
+      rows: { path: "$.tableResult.rows" }
+  - id: by_func
+    type: mcp
+    config:
+      url: "http://delper-api.wps.cn/service/ams/mcp"
+      headers:
+        X-Api-Key: "{{ env.DASHBOARD_API_KEY }}"
+        Cookie: "{{ env.DASHBOARD_COOKIE }}"
+      tool_name: "execute_raw_sql"
+      tool_arguments:
+        datasource: "ks_starrocks_k8s"
+        sql: |
+          SELECT func_name, COUNT(*) AS click_count
+          FROM hive.edw_ai.dwd_ai_funcclick_i_d
+          WHERE dt = '2026-04-24'
+          GROUP BY func_name
+          ORDER BY click_count DESC
+          LIMIT 8
+    response_mapping:
+      rows: { path: "$.tableResult.rows" }
+actions:
+  on_complete:
+    - type: save
+      config:
+        public: true
+---
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>得谱点击多维分析大屏</title>
+    <style>
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: Inter, "PingFang SC", "Microsoft YaHei", sans-serif;
+        color: #e6f1ff;
+        background: linear-gradient(140deg, #030712 0%, #0b122b 45%, #111827 100%);
+        padding: 24px;
+      }
+      .wrap { max-width: 1180px; margin: 0 auto; }
+      .title { margin: 0; font-size: 30px; font-weight: 800; }
+      .sub { margin-top: 8px; color: #8ca1c8; font-size: 14px; }
+      .cards {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 14px;
+        margin-top: 18px;
+      }
+      .card, .panel {
+        border: 1px solid rgba(148, 163, 184, 0.28);
+        border-radius: 14px;
+        background: rgba(9, 17, 38, 0.76);
+      }
+      .card { padding: 16px; }
+      .k { color: #96a8cc; font-size: 13px; }
+      .v { margin-top: 8px; font-size: 36px; font-weight: 800; color: #67e8f9; }
+      .panels {
+        margin-top: 14px;
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 14px;
+      }
+      .panel h3 {
+        margin: 0;
+        padding: 12px 14px;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+        font-size: 14px;
+        color: #b9cbef;
+      }
+      table { width: 100%; border-collapse: collapse; }
+      th, td {
+        padding: 9px 12px;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+        text-align: left;
+        font-size: 13px;
+      }
+      th { color: #8aa2cb; font-weight: 600; }
+      td:last-child { text-align: right; color: #7dd3fc; font-weight: 700; }
+      .meta { margin-top: 12px; color: #8ca1c8; font-size: 12px; }
+      @media (max-width: 980px) {
+        .cards, .panels { grid-template-columns: 1fr; }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <h1 class="title">得谱点击多维分析大屏</h1>
+      <div class="sub">MCP + SQL 直连（已在 YAML 内写死 SQL）</div>
+
+      <section class="cards">
+        <article class="card">
+          <div class="k">点击总次数</div>
+          <div class="v">{{ summary.click_count }}</div>
+        </article>
+        <article class="card">
+          <div class="k">点击总人数</div>
+          <div class="v">{{ summary.click_users }}</div>
+        </article>
+        <article class="card">
+          <div class="k">点击设备数</div>
+          <div class="v">{{ summary.click_devices }}</div>
+        </article>
+      </section>
+
+      <section class="panels">
+        <article class="panel">
+          <h3>按平台 TOP</h3>
+          <table>
+            <thead><tr><th>平台</th><th>点击次数</th></tr></thead>
+            <tbody>
+              {% for r in by_platform.rows %}
+              <tr><td>{{ r.platform }}</td><td>{{ r.click_count }}</td></tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </article>
+        <article class="panel">
+          <h3>按国家 TOP</h3>
+          <table>
+            <thead><tr><th>国家</th><th>点击次数</th></tr></thead>
+            <tbody>
+              {% for r in by_country.rows %}
+              <tr><td>{{ r.country }}</td><td>{{ r.click_count }}</td></tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </article>
+        <article class="panel">
+          <h3>按功能 TOP</h3>
+          <table>
+            <thead><tr><th>功能</th><th>点击次数</th></tr></thead>
+            <tbody>
+              {% for r in by_func.rows %}
+              <tr><td>{{ r.func_name }}</td><td>{{ r.click_count }}</td></tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </article>
+      </section>
+
+      <div class="meta">生成时间：{{ _generated_at }}</div>
+    </div>
+  </body>
+</html>

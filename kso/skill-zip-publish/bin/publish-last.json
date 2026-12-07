@@ -1,0 +1,25 @@
+﻿{
+    "time":  "2026-12-03T15:15:40",
+    "skillsDir":  "E:\\repository\\cowork-skills-wps\\skills",
+    "zip":  "C:\\Users\\yangyue\\.dsh\\skills\\skill-zip-publish\\bin\\skills.zip",
+    "entries":  232,
+    "zipBytes":  1077926,
+    "fixStatus":  "unchanged_valid",
+    "fixedCount":  0,
+    "check":  {
+                  "status":  "valid",
+                  "valid":  true,
+                  "skills":  [
+                                 "wps-batch-generate",
+                                 "wps-draft-by-wordtplremix",
+                                 "wps-draft-docx-generator",
+                                 "wps-table-filling"
+                             ],
+                  "diagnostics":  0
+              },
+    "upload":  {
+                   "ok":  false,
+                   "status":  404,
+                   "body":  "{\"hint\":\"资源不存在\",\"msg\":\"（40402）\",\"result\":\"NotFount\",\"v7code\":404000001}"
+               }
+}

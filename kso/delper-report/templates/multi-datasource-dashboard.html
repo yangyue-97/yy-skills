@@ -1,0 +1,289 @@
+---
+manifest:
+  version: "1.0"
+  name: "多数据源综合看板模板"
+  description: "演示同时绑定 delper-dashboard 指标、多维度拆分和 KPI 卡片的综合看板，浅色主题"
+datasources:
+  # DS1: 主指标近 N 天趋势
+  - id: main_trend
+    type: mcp
+    config:
+      url: "http://delper-api.wps.cn/service/dashboard/api/v1/mcp"
+      headers:
+        X-Api-Key: "{{ env.DASHBOARD_API_KEY }}"
+        Cookie: "{{ env.DASHBOARD_COOKIE }}"
+      tool_name: "query_chart_table_data"
+      tool_arguments:
+        chartConfig: |-
+          {"projectId":1,"page":{"limit":30,"offset":0},"dimensions":["metric_time"],"metrics":["YOUR_METRIC_1","YOUR_METRIC_2"],"chartType":"ai_table","source":"dataAsker","periods":[{"type":"custom","timeUnit":"day","periodType":2,"dateConfigs":[{"timeUnit":"day","offset":30,"limitMinPeriod":false,"timeType":0},{"timeUnit":"day","offset":1,"limitMinPeriod":false,"timeType":0}]}],"option":{"refreshCache":false,"queryType":"hybrid"}}
+    response_mapping:
+      rows: { path: "$.data.data.data.records", transform: "raw" }
+    mock:
+      rows:
+        - { metric_time: "2026-05-01", YOUR_METRIC_1: 10200000, YOUR_METRIC_2: 2050000 }
+        - { metric_time: "2026-05-02", YOUR_METRIC_1: 10350000, YOUR_METRIC_2: 2080000 }
+        - { metric_time: "2026-05-03", YOUR_METRIC_1: 10100000, YOUR_METRIC_2: 2020000 }
+        - { metric_time: "2026-05-04", YOUR_METRIC_1: 10500000, YOUR_METRIC_2: 2120000 }
+        - { metric_time: "2026-05-05", YOUR_METRIC_1: 10600000, YOUR_METRIC_2: 2150000 }
+
+  # DS2: 按维度 A 拆分（如一级部门/BG）
+  - id: by_dept
+    type: mcp
+    config:
+      url: "http://delper-api.wps.cn/service/dashboard/api/v1/mcp"
+      headers:
+        X-Api-Key: "{{ env.DASHBOARD_API_KEY }}"
+        Cookie: "{{ env.DASHBOARD_COOKIE }}"
+      tool_name: "query_chart_table_data"
+      tool_arguments:
+        chartConfig: |-
+          {"projectId":1,"page":{"limit":100,"offset":0},"dimensions":["YOUR_DIM_1"],"metrics":["YOUR_METRIC_1","YOUR_METRIC_2"],"chartType":"ai_table","source":"dataAsker","ordersConfig":[{"index":0,"order":"desc","fieldName":"YOUR_METRIC_1"}],"periods":[{"type":"custom","timeUnit":"day","periodType":2,"dateConfigs":[{"timeUnit":"day","offset":1,"limitMinPeriod":false,"timeType":0},{"timeUnit":"day","offset":1,"limitMinPeriod":false,"timeType":0}]}],"option":{"refreshCache":false,"queryType":"hybrid"}}
+    response_mapping:
+      rows: { path: "$.data.data.data.records", transform: "raw" }
+    mock:
+      rows:
+        - { YOUR_DIM_1: "部门A", YOUR_METRIC_1: 4200000, YOUR_METRIC_2: 850000 }
+        - { YOUR_DIM_1: "部门B", YOUR_METRIC_1: 3800000, YOUR_METRIC_2: 720000 }
+        - { YOUR_DIM_1: "部门C", YOUR_METRIC_1: 2600000, YOUR_METRIC_2: 580000 }
+
+  # DS3: 带维度筛选的查询示例（filtersConfig）
+  - id: filtered
+    type: mcp
+    config:
+      url: "http://delper-api.wps.cn/service/dashboard/api/v1/mcp"
+      headers:
+        X-Api-Key: "{{ env.DASHBOARD_API_KEY }}"
+        Cookie: "{{ env.DASHBOARD_COOKIE }}"
+      tool_name: "query_chart_table_data"
+      tool_arguments:
+        chartConfig: |-
+          {"projectId":1,"page":{"limit":50,"offset":0},"dimensions":["metric_time","YOUR_DIM_2"],"metrics":["YOUR_METRIC_1"],"chartType":"ai_table","source":"dataAsker","filtersConfig":{"YOUR_FILTER_DIM":[{"condition":"eq","value":["筛选值1"]}]},"periods":[{"type":"custom","timeUnit":"day","periodType":2,"dateConfigs":[{"timeUnit":"day","offset":7,"limitMinPeriod":false,"timeType":0},{"timeUnit":"day","offset":1,"limitMinPeriod":false,"timeType":0}]}],"option":{"refreshCache":false,"queryType":"hybrid"}}
+    response_mapping:
+      rows: { path: "$.data.data.data.records", transform: "raw" }
+    mock:
+      rows:
+        - { metric_time: "2026-05-05", YOUR_DIM_2: "子类1", YOUR_METRIC_1: 1200000 }
+        - { metric_time: "2026-05-05", YOUR_DIM_2: "子类2", YOUR_METRIC_1: 980000 }
+
+actions:
+  on_complete:
+    - type: save
+      config:
+        public: true
+env:
+  DASHBOARD_API_KEY: ""
+  DASHBOARD_COOKIE: ""
+---
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>多数据源综合看板</title>
+<style>
+:root {
+  --bg: #f5f4ed;
+  --ink: #26251e;
+  --muted: #6b6560;
+  --line: #e0dcd0;
+  --accent: #c96442;
+  --card: #faf9f5;
+  --tone-up: #15803d;
+  --tone-dn: #c62828;
+  --bar-bg: #e8e4db;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  padding: 1.75rem 0 2.5rem;
+  font-family: ui-sans-serif, "PingFang SC", "Microsoft YaHei", sans-serif;
+  background: var(--bg);
+  color: var(--ink);
+  font-size: 14px;
+}
+.page { width: 100%; max-width: 1200px; margin: 0 auto; padding: 0 1.5rem; }
+h1 { font-size: 1.35rem; margin: 0 0 .35rem; }
+.sub { color: var(--muted); font-size: .88rem; margin-bottom: 1.25rem; }
+.meta {
+  display: flex; flex-wrap: wrap; gap: .5rem 1.25rem;
+  padding: .65rem .85rem; background: var(--card);
+  border: 1px solid var(--line); border-radius: 8px;
+  margin-bottom: 1.25rem; font-size: .82rem;
+}
+.meta strong { color: var(--ink); }
+
+/* KPI 卡片 */
+.kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 1rem; margin-bottom: 1.5rem; }
+.kpi-card {
+  background: #fff; border-radius: 12px; padding: 1rem 1.1rem;
+  border: 1px solid rgba(224,220,208,.95);
+  box-shadow: 0 2px 14px rgba(38,37,30,.07);
+  text-align: center;
+}
+.kpi-title { font-size: .84rem; font-weight: 600; color: var(--muted); margin-bottom: .45rem; }
+.kpi-value { font-size: 1.85rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+.kpi-unit { font-size: .95rem; color: var(--muted); font-weight: 600; }
+.kpi-sub { font-size: .72rem; color: var(--muted); margin-top: .3rem; }
+.tone-up { color: var(--tone-up) !important; font-weight: 700; }
+.tone-dn { color: var(--tone-dn) !important; font-weight: 700; }
+
+/* 区块标题 */
+section h2 {
+  font-size: .95rem; border-bottom: 2px solid rgba(201,100,66,.35);
+  padding-bottom: .35rem; margin: 1.5rem 0 .75rem;
+}
+
+/* 趋势图 */
+.trend-wrap {
+  background: #fff; border: 1px solid var(--line); border-radius: 12px;
+  padding: 1rem; margin-bottom: 1.5rem;
+}
+.trend-bars { display: flex; align-items: flex-end; gap: 2px; height: 160px; }
+.trend-bar { flex: 1; border-radius: 2px 2px 0 0; min-width: 1px; transition: height .2s; }
+.trend-axis { font-size: .72rem; color: var(--muted); text-align: center; margin-top: .3rem; }
+
+/* 数据表格 */
+table.data { width: 100%; border-collapse: collapse; font-size: .82rem; margin-bottom: 1rem; }
+table.data th, table.data td { border: 1px solid var(--line); padding: .45rem .55rem; text-align: left; }
+table.data th { background: rgba(201,100,66,.08); color: var(--muted); font-weight: 650; }
+table.data td.num { text-align: right; font-variant-numeric: tabular-nums; }
+
+/* Tab 切换 */
+.tab-wrap { margin-top: 1.25rem; }
+.tab-hd { display: flex; gap: .35rem; margin-bottom: .65rem; }
+.tab-btn {
+  font: inherit; padding: .45rem .85rem; border: 1px solid var(--line);
+  border-radius: 8px; background: #fff; cursor: pointer; color: var(--muted); font-size: .82rem;
+}
+.tab-btn:hover { border-color: var(--accent); color: var(--ink); }
+.tab-btn[aria-selected="true"] { border-color: var(--accent); color: var(--accent); font-weight: 650; background: rgba(201,100,66,.06); }
+.tab-panel { display: none; }
+.tab-panel.active { display: block; }
+
+/* 口径说明 */
+.note {
+  font-size: .72rem; color: var(--muted); line-height: 1.55;
+  margin-top: 1rem; padding: .85rem 1rem;
+  border-left: 3px solid var(--accent); background: rgba(255,255,255,.55);
+}
+</style>
+</head>
+<body>
+
+{# ═══ 辅助宏 ═══ #}
+{% macro wan(v) %}{{ "%.1f"|format((v|float) / 10000) }}{% endmacro %}
+{% macro pct_str(v) %}{% if v is none %}—{% elif v > 0 %}+{{ "%.2f"|format(v) }}%{% else %}{{ "%.2f"|format(v) }}%{% endif %}{% endmacro %}
+
+{# ═══ 数据预处理 ═══ #}
+{% set latest = main_trend.rows[-1] if main_trend.rows else {} %}
+{% set prev = main_trend.rows[-2] if main_trend.rows|length >= 2 else {} %}
+
+{% set m1_cur = (latest.YOUR_METRIC_1 or 0)|float %}
+{% set m1_prev = (prev.YOUR_METRIC_1 or 0)|float %}
+{% set m2_cur = (latest.YOUR_METRIC_2 or 0)|float %}
+{% set m2_prev = (prev.YOUR_METRIC_2 or 0)|float %}
+
+{% set m1_dod = (100.0 * (m1_cur - m1_prev) / m1_prev) if m1_prev > 0 else 0 %}
+{% set m2_dod = (100.0 * (m2_cur - m2_prev) / m2_prev) if m2_prev > 0 else 0 %}
+
+<div class="page">
+
+{# ═══ 标题 ═══ #}
+<h1>YOUR_DASHBOARD_TITLE</h1>
+<p class="sub">多数据源综合看板 · 自动生成</p>
+
+<div class="meta">
+  <span><strong>数据截止</strong> {{ latest.metric_time or "—" }}</span>
+  <span><strong>生成时间</strong> {{ _generated_at }}</span>
+</div>
+
+{# ═══ KPI 卡片 ═══ #}
+<div class="kpi-grid">
+  <div class="kpi-card">
+    <div class="kpi-title">指标 1</div>
+    <div><span class="kpi-value">{{ wan(m1_cur) }}</span><span class="kpi-unit">万</span></div>
+    <div class="kpi-sub {% if m1_dod >= 0 %}tone-up{% else %}tone-dn{% endif %}">日环比 {{ pct_str(m1_dod) }}</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-title">指标 2</div>
+    <div><span class="kpi-value">{{ wan(m2_cur) }}</span><span class="kpi-unit">万</span></div>
+    <div class="kpi-sub {% if m2_dod >= 0 %}tone-up{% else %}tone-dn{% endif %}">日环比 {{ pct_str(m2_dod) }}</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-title">近 {{ main_trend.rows|length }} 天指标 1 均值</div>
+    {% set m1_avg = (main_trend.rows | map(attribute='YOUR_METRIC_1') | sum) / main_trend.rows|length if main_trend.rows else 0 %}
+    <div><span class="kpi-value">{{ wan(m1_avg) }}</span><span class="kpi-unit">万</span></div>
+  </div>
+</div>
+
+{# ═══ 趋势图 ═══ #}
+<section>
+<h2>趋势走势</h2>
+<div class="trend-wrap">
+{% set m1_vals = main_trend.rows | map(attribute='YOUR_METRIC_1') | list %}
+{% set m1_max = m1_vals|max if m1_vals and m1_vals|max > 0 else 1 %}
+{% set m1_min = m1_vals|min if m1_vals else 0 %}
+{% set m1_range = m1_max - m1_min if m1_max > m1_min else 1 %}
+<div class="trend-bars">
+{% for v in m1_vals %}
+<div class="trend-bar" style="height:{{ ((v - m1_min) / m1_range * 140 + 4)|int }}px;background:var(--accent);opacity:.65"></div>
+{% endfor %}
+</div>
+<div class="trend-axis">{{ main_trend.rows[0].metric_time }} — {{ main_trend.rows[-1].metric_time }}</div>
+</div>
+</section>
+
+{# ═══ 维度拆分表格 ═══ #}
+<section>
+<h2>维度拆分</h2>
+<table class="data">
+<thead>
+<tr><th>维度</th><th>指标 1</th><th>指标 2</th><th>指标 1 占比</th></tr>
+</thead>
+<tbody>
+{% set dept_m1_total = by_dept.rows | map(attribute='YOUR_METRIC_1') | sum %}
+{% for row in by_dept.rows %}
+{% set share = (100.0 * row.YOUR_METRIC_1 / dept_m1_total) if dept_m1_total else 0 %}
+<tr>
+  <td>{{ row.YOUR_DIM_1 }}</td>
+  <td class="num">{{ wan(row.YOUR_METRIC_1) }}万</td>
+  <td class="num">{{ wan(row.YOUR_METRIC_2) }}万</td>
+  <td class="num">{{ "%.1f"|format(share) }}%</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</section>
+
+{# ═══ 筛选数据表格 ═══ #}
+{% if filtered.rows %}
+<section>
+<h2>筛选维度明细</h2>
+<table class="data">
+<thead><tr><th>日期</th><th>维度 2</th><th>指标 1</th></tr></thead>
+<tbody>
+{% for row in filtered.rows %}
+<tr>
+  <td>{{ row.metric_time }}</td>
+  <td>{{ row.YOUR_DIM_2 }}</td>
+  <td class="num">{{ wan(row.YOUR_METRIC_1) }}万</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</section>
+{% endif %}
+
+{# ═══ 口径说明 ═══ #}
+<div class="note">
+<strong>口径说明</strong><br>
+指标 1：YOUR_METRIC_1_DISPLAY_NAME（YOUR_METRIC_1）<br>
+指标 2：YOUR_METRIC_2_DISPLAY_NAME（YOUR_METRIC_2）<br>
+数据源：delper 指标平台 · projectId=1<br>
+生成时间：{{ _generated_at }}
+</div>
+
+</div>
+
+</body>
+</html>

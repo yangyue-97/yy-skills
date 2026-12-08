@@ -33,11 +33,13 @@ invoke_agent lingxiclaw                      [根 span，duration 单位为微�
 | `command == "wps_doc_js"`（仅读 `manuals` 记为 `wps_doc_js(manuals)`） | `wps_doc_js` | L2 OOXML 脚本 |
 | `command` 为 `jsrunner`/`kwpsjsrunner`/`jsapisearch` | `<command>` | JSAPI 脚本 |
 | `command` 为 `draftTool`/`everythingsearchcli` 等 | `client:<command>` | 客户端辅助 |
-| `command` 为非标识符长串（如整行 PowerShell） | `client:<invalid_command>` | 模型幻觉 |
+| `agent_turn` 内真实调用但漏传 `command` | `client:<missing_command>` | 参数畸形（记 `MISSING_COMMAND`） |
+| `command` 为非标识符长串（如整行 PowerShell） | `client:<invalid_command>` | 模型幻觉（记 `INVALID_COMMAND`） |
 
-## 4. 用户原话与双层解耦耗时模型
+## 4. 用户原话、结构化判错与双层解耦耗时模型
 
-- **用户原话**：在 `chat <model>` 的 `gen_ai.input.messages` 中，消息 `parts[]` 正文字段为 `content`（非 `text`）。用 `<user_request[^>]*>([\s\S]*?)</user_request>` 抽取并按时间升序去重。
+- **用户原话（防历史回放重复）**：每轮 `chat <model>` 的 `gen_ai.input.messages`（`parts[].content`）携带全量历史消息；首轮恢复前置历史后，后续每轮仅取该 `chat` 中**最后一条** `<user_request>` 并做相邻去重，同时剥离 `interrupted` 续跑前缀并记入 `USER_INTERRUPTED` 信号。
+- **结构化工具判错（防 `"error":null` / `"isError":false` / 技能手册正文假阳性）**：先执行最多 3 层 JSON 解包（兼容 ES 星号脱敏值修复），按 `ok == false`、`isError == true`、`exit_code != 0`、非空 `error`/`err`、`forward-exec-failed`、`stderr_output` 内层错误码判定；纯文本工具按各工具显式失败头（如 `加载技能...失败`、`退出码: 非0`、`等待超时`、`Python 执行异常`）判定，严禁对 `load_skill`/`file`/`wps_read` 返回的正文跑宽泛关键词正则。
 - **双层耗时模型**（单位 ms，span 时间均为微秒 `/ 1000`）：
   - `active_turn_wall_ms`：各业务请求有效执行窗口总和；
   - `user_gap_ms`：多条业务 trace 之间的用户思考/离开间隔；

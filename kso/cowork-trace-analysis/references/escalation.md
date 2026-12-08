@@ -7,7 +7,7 @@
 适用：怀疑「工具 schema / skill 未加载或误导」vs「模型看见规则仍违规」。
 
 ```powershell
-$FETCH = "$env:USERPROFILE\.cursor\skills\fetch-trace-cli\scripts\trace_fetch.py"
+$FETCH = "$env:USERPROFILE\.agents\skills\fetch-trace-cli\scripts\trace_fetch.py"
 python -X utf8 $FETCH fetch <trace_id> --env prod --hydrate --out "analysis/traces/<round>"
 ```
 

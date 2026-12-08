@@ -38,22 +38,22 @@ analysis/out/<round>/_verdicts.json
 ## 阶段 1 · 取数、解密与五项实质门禁
 
 ```powershell
-$FETCH = "$env:USERPROFILE\.cursor\skills\fetch-trace-cli\scripts\trace_fetch.py"
+$FETCH = "$env:USERPROFILE\.agents\skills\fetch-trace-cli\scripts\trace_fetch.py"
 python -X utf8 $FETCH fetch --sessions-file "analysis/out/<round>/_sids.txt" `
   --env prod --out "analysis/traces/<round>" --shards 6
 
 $TK = "$env:USERPROFILE\.agents\skills\cowork-trace-analysis\scripts\tracekit.py"
 python -X utf8 $TK index "analysis/traces/<round>" `
-  --cases "analysis/out/<round>/_cases.json" --check
+  --cases "analysis/out/<round>/_cases.json" --check --probed-envs gray
 ```
 
 - 遇到 exit `3`（`needs_jwt` / `needs_mfa`）立即中止并请用户刷新 Cookie 或提供手机 MFA 验证码。
-- **`index --check` 五项硬门禁**：
-  1. 读取 `_results.json`（兼容单条结果），全部条目 `plaintext_ok == true`、`residual == 0`，`prod/gray` 密文必有 `decrypted == true`。
-  2. `_verify.log` 末尾含 `✅ 零残留，结构与原始完全一致`。
-  3. 扫描全部 `^[0-9a-f]{32}\.txt$`：无任何 `.s`/`.z.s` 结尾 tag；含 `chat <model>` 的业务 trace 至少 1 条有非空明文 `gen_ai.input.messages` 与 `gen_ai.output.messages`；`gen_ai.tool.input` 唯一值种类 >1。
-  4. 若某会话末条 span 距当前时间 `< 10 分钟`，告警提示 ES 近实时索引可能未刷完。
-  5. 对 `_sessions.json` 未命中的 `sid`，先用 `--env gray` 探针复查；仍无 trace 且清单含冷启动极短耗时/网络错误特征才标 `pre_session`，否则标 `not_in_env(checked: prod,gray)`；清单本身无 ID 标 `no_id_in_source`。
+- **`index --check` 五项硬门禁**（默认缺失体检产物直接 exit `1`；合成/历史无体检文件目录需显式传 `--allow-missing-artifacts` 并记入 `_index.json.gates_exempted`）：
+  1. 读取 `_results.json`（`>50` 条必有），全部条目 `plaintext_ok == true`、`residual == 0`，`prod/gray` 密文必有 `decrypted == true`。
+  2. `prod/gray` 环境必有 `_verify.log` 且末尾含 `✅ 零残留，结构与原始完全一致`。
+  3. 扫描全部 `^[0-9a-f]{32}\.txt$`：无任何 `.s`/`.z.s` 结尾 tag；含 `chat <model>` 的业务 trace 必有非空明文 `gen_ai.input.messages` 或 `gen_ai.output.messages`；多文件 `gen_ai.tool.input` 唯一值种类 >1。
+  4. 按文件取末条 span 结束时刻，若距当前时间 `< 10 分钟`，单文件输出一条告警提示 ES 近实时索引可能未刷完。
+  5. 对 `_sessions.json` 未命中的 `sid`，先用 `--env gray` 反查（结果可存 `_sessions_gray.json` 或传 `--probed-envs gray`）；仍无 trace 且含冷启动/假 success/网络异常特征标 `pre_session`，否则标 `not_in_env`（记录 `probed_envs`）；原清单无 ID 标 `no_id_in_source`。
 
 ## 阶段 2 · 会话级预解剖
 

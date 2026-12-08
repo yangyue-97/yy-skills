@@ -19,4 +19,4 @@ description: 本机 WPS 开发与常用操作手册（索引式，细节在 refe
 1. 大多数操作封装在 PowerShell profile 函数里（`C:\Users\yangyue\Documents\PowerShell\yy.ps1` 等），直接调函数，不要重复造轮子；函数行为以 references 里的说明为准。
 2. 杀 WPS 进程前优先用 `Stop-Wps`（有确认逻辑），不要盲目 `taskkill`；替换/编译前必须先停进程，否则文件被占用。
 3. `make` 有个易拼错的别名 `maek`，指的都是同一个函数。
-4. 涉及编写技能时，遵守 skill-authoring 规范：用户级技能只写 `~/.agents/skills`（junction → `E:\yy-skills\kso`），改完 commit + push 并跑 `sync.ps1 verify`。
+4. 涉及编写技能时，遵守 skill-authoring 规范：手写技能直接写 `~/.agents/skills`（联合根，真实目录），写完跑 `pwsh D:\DSHWorkSpace\agent-skills\sync.ps1 apply` 自动折叠进 kso（git）并挂回 junction，再 commit + push + verify；外部安装器（REA 等）装联合根，其托管的技能不要折叠、不要手改。

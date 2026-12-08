@@ -21,7 +21,7 @@
 
 ## 3. 子代理职责红线
 
-1. **只读 `_digests/case_<idx>.md`（及必要时 `case_<idx>.json`）起步**：严禁整读原始 `.txt` 或重写解析脚本；需看某条截断 span 原文时，仅调用 `tracekit.py inspect --tid <tid> --span <span_id>`。
+1. **只读 `_digests/case_<idx>.md`（及必要时 `case_<idx>.json`）起步**：严禁整读原始 `.txt` 或重写解析脚本；需看某条截断 span 原文时，仅调用 `tracekit.py inspect "analysis/traces/<round>" --tid <tid> --span <span_id>`。
 2. **严禁子代理自编 `A1..Dn` 子编号**：子代理只输出候选大类（`primary_cat` / `secondary_cats`）与一句根因机制描述，全局子编号由主代理在阶段 4 统一聚类分配。
 
 ## 4. 子代理提示词模板

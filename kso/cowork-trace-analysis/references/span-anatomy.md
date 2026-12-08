@@ -21,7 +21,7 @@ invoke_agent lingxiclaw                      [根 span，duration 单位为微�
 
 **强制清洗规则**：
 1. **剔除外层 `chat` 包装器**：只采集带 `gen_ai.usage.input_tokens`（或父节点为 `agent_turn *`）的 `chat <model>` span。
-2. **剔除桥接镜像 `execute_tool`**：`client_run_command` 存在 1:1 的无 `"command"` 键桥接镜像 span（`input` 仅含 `brief`/`reason` 且父节点非 `agent_turn *`），统计调用次数、错误与耗时前必须过滤。
+2. **剔除网关镜像与生命周期伪工具 `execute_tool`**：网关服务（`cowork-copilot-api-public-*`）直挂根 span（非 `agent_turn` 子节点）会产出 1:1 桥接镜像（如无 `"command"` 键的 `client_run_command` 及数字 `call_id` 的 `jsapi_wiki`/`memory`/`generate_image`）与生命周期伪工具（`run_end`/`sync_snapshot`/`source_resolve`），统计调用次数、错误与耗时前必须统一过滤。
 
 ## 3. `client_run_command` 二级子通道解包
 
@@ -39,9 +39,11 @@ invoke_agent lingxiclaw                      [根 span，duration 单位为微�
 ## 4. 用户原话、结构化判错与双层解耦耗时模型
 
 - **用户原话（防历史回放重复）**：每轮 `chat <model>` 的 `gen_ai.input.messages`（`parts[].content`）携带全量历史消息；首轮恢复前置历史后，后续每轮仅取该 `chat` 中**最后一条** `<user_request>` 并做相邻去重，同时剥离 `interrupted` 续跑前缀并记入 `USER_INTERRUPTED` 信号。
-- **结构化工具判错（防 `"error":null` / `"isError":false` / 技能手册正文假阳性）**：先执行最多 3 层 JSON 解包（兼容 ES 星号脱敏值修复），按 `ok == false`、`isError == true`、`exit_code != 0`、非空 `error`/`err`、`forward-exec-failed`、`stderr_output` 内层错误码判定；纯文本工具按各工具显式失败头（如 `加载技能...失败`、`退出码: 非0`、`等待超时`、`Python 执行异常`）判定，严禁对 `load_skill`/`file`/`wps_read` 返回的正文跑宽泛关键词正则。
+- **结构化工具判错与文档级错误分离**：
+  - **工具层错误（`error_spans`）**：先执行最多 3 层 JSON 解包（兼容 ES 星号脱敏值修复），按 `ok == false`、`isError == true`、`exit_code != 0`、非空 `error`/`err`、`forward-exec-failed`、`stderr_output` 内层错误码判定；纯文本工具按各工具显式失败头（如 `加载技能...失败`、`退出码: 非0`、`等待超时`、`Python 执行异常`）判定，严禁对 `load_skill`/`file`/`wps_read` 返回的正文跑宽泛关键词正则。
+  - **文档级错误文本（`doc_error_texts`）**：当工具调用本身返回成功（`ok: true` / `isError: false`），但观测到的文档内容仍含域错误文本（`!语法错误`、`错误！未定义书签`、`错误！未找到目录项` 等，排除 `load_skill`/`jsapi_wiki` 手册）时，单独记入 `doc_error_texts`、触发 `DOC_ERROR_TEXT` 信号并在摘要卡与轨迹 `[DOC_ERR: ...]` 高亮，不混入 `error_spans`。
 - **双层耗时模型**（单位 ms，span 时间均为微秒 `/ 1000`）：
   - `active_turn_wall_ms`：各业务请求有效执行窗口总和；
   - `user_gap_ms`：多条业务 trace 之间的用户思考/离开间隔；
-  - `tail_hang_ms`：`max(0, reported_duration_ms - 会话总跨度)`，专门捕获 `-32071` 死锁后无新 span 写入的尾部僵死时长；
+  - `tail_hang_ms`：传入 `reported_duration_s`（`_cases.json` 或 `--reported-duration-s`）时为 `max(0, reported_duration_ms - 会话总跨度)`，未传时为 `null`（摘要显示 `N/A(无上报耗时)`，导出表留空，不填假 `0`）；
   - **有效窗口五桶**（基于区间并集，不重叠双算）：`doccmd`（`client_run_command`）、`shell`（`bash` + `await`）、`python`（`python_cell_exec`）、`other_tool`（其余 `execute_tool`）、`llm_chat`（有效 `chat <model>`），剩余为 `framework_idle`。

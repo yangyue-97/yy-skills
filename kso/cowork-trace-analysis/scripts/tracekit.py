@@ -7,6 +7,7 @@ import argparse
 import csv
 import datetime as dt
 import json
+import math
 import re
 import sys
 import zipfile
@@ -17,9 +18,16 @@ from xml.sax.saxutils import escape as xml_escape
 TRACE_FILE_RE = re.compile(r"^[0-9a-f]{32}\.txt$")
 USER_REQ_RE = re.compile(r"<user_request[^>]*>([\s\S]*?)</user_request>")
 INTERRUPT_PREFIX_RE = re.compile(r"^interrupted[\s:：-]*", re.I)
-CASE_HEADING_RE = re.compile(r"^###\s+(\d+)(?:\s*[~～\-]\s*(\d+))?\s*[.、:：\s]", re.M)
+# Match `### 1. ...` or `### 11~14. ...` while ignoring `### 1.5 小节`
+CASE_HEADING_RE = re.compile(r"^###\s+(\d+)(?:\s*[~～\-]\s*(\d+))?(?:\.(?!\d)|[、:：]|\s+(?=\S))", re.M)
 FENCED_BLOCK_RE = re.compile(r"```[^\n]*\n([\s\S]*?)```")
 INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+XML_ILLEGAL_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+DOC_ERROR_MARKER_RE = re.compile(
+    r"(!语法错误[^\"'\n\r\\<>]{0,12}|错误[！!]\s*(?:未定义书签|未找到目录项|引用源未找到|未指定书签|未[^\"'\n\r\\<>。]{1,14})[。.]?)"
+)
+BARE_PCT_RE = re.compile(r"(?<![A-Za-z0-9_])\d+(?:\.\d+)?%")
+PCT_CONTEXT_RE = re.compile(r"(/|案|条|轮|命中|占比|桶|token|span|缓存|自纠|猜参|错误|失败|成功)", re.I)
 
 DOCCLI_CMDS = {
     "wps_read",
@@ -32,8 +40,13 @@ DOCCLI_CMDS = {
     "pdf_read",
 }
 JS_CMDS = {"jsrunner", "kwpsjsrunner", "jsapisearch"}
+MANUAL_TOOLS = {"load_skill", "jsapi_wiki"}
+LIFECYCLE_PSEUDO_TOOLS = {"run_end", "sync_snapshot", "source_resolve"}
+GATEWAY_SERVICES = {"cowork-copilot-api-public-prod", "cowork-copilot-api-public-gray", "cowork-copilot-api-public-test"}
 VALID_EVIDENCE_LEVELS = {"L1", "L2", "L3", "L4"}
+EV_RANK = {"L1": 1, "L2": 2, "L3": 3, "L4": 4}
 VALID_CLAIM_STATUSES = {"confirmed", "corrected", "supplemented", "no_claim"}
+BARE_CONFIRM_WORDS = {"一致", "证实", "相符", "无差异", "与清单一致", "ok", "yes", "confirmed"}
 VALID_MISSING_CATEGORIES = {"pre_session", "not_in_env", "no_id_in_source"}
 COLD_START_HINT_RE = re.compile(r"(冷启动|假\s*success|网络异常|未建立会话|pre[_-]?session)", re.I)
 SECRET_PAT = re.compile(r"(eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}|kso_jwt_token=[A-Za-z0-9._-]+)")
@@ -62,6 +75,30 @@ class TracekitError(Exception):
     """User-facing deterministic CLI error (no raw traceback)."""
 
 
+def safe_int(val: Any, default: int = 0) -> int:
+    if isinstance(val, bool) or val is None:
+        return default
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return default if (math.isnan(val) or math.isinf(val)) else int(val)
+    try:
+        return int(float(str(val).strip()))
+    except Exception:
+        return default
+
+
+def parse_exit_code(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val
+    s = str(val).strip()
+    if re.match(r"^-?\d+$", s):
+        return int(s)
+    return None
+
+
 def load_json(path: Path) -> Any:
     if not path.is_file():
         raise TracekitError(f"JSON 文件不存在: {path}")
@@ -80,6 +117,18 @@ def dump_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+def validate_cases_data(data: Any, path: Path) -> dict[str, Any]:
+    if not isinstance(data, dict) or not isinstance(data.get("cases"), list):
+        raise TracekitError(f"cases 文件结构非法（须为含 cases 数组的对象）: {path}")
+    for pos, c in enumerate(data["cases"], 1):
+        if not isinstance(c, dict):
+            raise TracekitError(f"cases[{pos}] 不是 JSON 对象: {path}")
+        idx = c.get("idx")
+        if isinstance(idx, bool) or not isinstance(idx, int) or idx < 1:
+            raise TracekitError(f"cases[{pos}] 缺少合法正整数 idx 字段（请按阶段 0 规范化 _cases.json）: {path}")
+    return data
 
 
 def unwrap_json(raw: Any, max_depth: int = 3) -> Any:
@@ -121,17 +170,30 @@ def list_trace_files(trace_dir: Path) -> list[Path]:
     return sorted(p for p in trace_dir.iterdir() if p.is_file() and TRACE_FILE_RE.match(p.name))
 
 
-def merge_intervals_ms(intervals: list[tuple[int, int]]) -> float:
-    if not intervals:
-        return 0.0
-    pts = sorted(intervals)
+def normalize_target_dir_and_tid(target_str: str, tid_arg: str | None) -> tuple[Path, str | None]:
+    p = Path(target_str)
+    tid = tid_arg[:-4] if (tid_arg and tid_arg.endswith(".txt")) else tid_arg
+    if p.is_file():
+        return p.parent, (tid or p.stem)
+    return p, tid
+
+
+def merge_interval_list(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    valid = [(s, e) for s, e in intervals if e >= s]
+    if not valid:
+        return []
+    pts = sorted(valid)
     merged: list[list[int]] = [[pts[0][0], pts[0][1]]]
     for s, e in pts[1:]:
         if s <= merged[-1][1]:
             merged[-1][1] = max(merged[-1][1], e)
         else:
             merged.append([s, e])
-    return sum(max(0, e - s) for s, e in merged) / 1000.0
+    return [(s, e) for s, e in merged]
+
+
+def merge_intervals_ms(intervals: list[tuple[int, int]]) -> float:
+    return sum(max(0, e - s) for s, e in merge_interval_list(intervals)) / 1000.0
 
 
 def parse_tool_input(raw: Any) -> dict[str, Any]:
@@ -172,8 +234,8 @@ def clean_user_prompt(raw_prompt: str) -> tuple[str, bool]:
     return txt, interrupted
 
 
-def extract_chat_requests(chat_span: dict[str, Any]) -> list[str]:
-    """Return all <user_request> blocks inside a single chat span's input messages."""
+def extract_chat_requests(chat_span: dict[str, Any]) -> list[tuple[str, bool]]:
+    """Return all <user_request> blocks inside user-role messages of a single chat span."""
     td = tag_map(chat_span)
     raw_msgs = td.get("gen_ai.input.messages")
     if not raw_msgs:
@@ -181,54 +243,65 @@ def extract_chat_requests(chat_span: dict[str, Any]) -> list[str]:
     msgs = unwrap_json(raw_msgs, max_depth=2)
     if not isinstance(msgs, list):
         return []
-    reqs: list[str] = []
+    reqs: list[tuple[str, bool]] = []
     for m in msgs:
         if not isinstance(m, dict):
             continue
-        for p in m.get("parts", []) or []:
-            if not isinstance(p, dict):
-                continue
-            txt = p.get("content")
-            if not isinstance(txt, str) or not txt:
-                continue
-            for match in USER_REQ_RE.findall(txt):
-                if match.strip():
-                    reqs.append(match.strip())
+        role = m.get("role")
+        if role is not None and role != "user":
+            continue
+        parts = m.get("parts")
+        texts: list[str] = []
+        if isinstance(parts, list):
+            for p in parts:
+                if isinstance(p, dict) and isinstance(p.get("content"), str) and p["content"]:
+                    texts.append(p["content"])
+        elif isinstance(m.get("content"), str) and m["content"]:
+            texts.append(m["content"])
+
+        for txt in texts:
+            matches = USER_REQ_RE.findall(txt)
+            for match in matches:
+                cleaned, intr = clean_user_prompt(match)
+                if cleaned:
+                    reqs.append((cleaned, intr))
     return reqs
 
 
 def extract_session_user_inputs(ordered_chats: list[dict[str, Any]]) -> tuple[list[str], bool]:
-    """Extract deduplicated chronological user turns without history-replay explosion.
-
-    Each chat span carries full conversation history [u1, ..., uk]; only the last
-    <user_request> of each chat is that turn's active prompt. On the very first
-    observed chat we also recover prior history if earlier traces were omitted.
-    """
+    """Extract chronological user turns via prefix/overlap incremental diff (P0-B)."""
     out: list[str] = []
+    prev_reqs: list[str] = []
     had_interrupt = False
-    initialized = False
 
     for c in ordered_chats:
-        reqs = extract_chat_requests(c)
-        if not reqs:
+        pairs = extract_chat_requests(c)
+        if not pairs:
             continue
-        candidates = reqs if not initialized else [reqs[-1]]
-        initialized = True
-        for raw_u in candidates:
-            cleaned, intr = clean_user_prompt(raw_u)
+        cur: list[str] = []
+        for cleaned, intr in pairs:
             if intr:
                 had_interrupt = True
-            if cleaned and (not out or out[-1] != cleaned):
-                out.append(cleaned)
+            cur.append(cleaned)
+
+        if not prev_reqs:
+            out.extend(cur)
+        elif len(cur) >= len(prev_reqs) and cur[: len(prev_reqs)] == prev_reqs:
+            out.extend(cur[len(prev_reqs) :])
+        else:
+            overlap = 0
+            max_k = min(len(prev_reqs), len(cur))
+            for k in range(max_k, 0, -1):
+                if prev_reqs[-k:] == cur[:k]:
+                    overlap = k
+                    break
+            out.extend(cur[overlap:])
+        prev_reqs = cur
     return out, had_interrupt
 
 
 def classify_tool_output(tool_name: str, raw_output: Any) -> tuple[bool, str, bool]:
-    """Structured tool error detection returning (is_error, concise_excerpt, committed_ok).
-
-    Avoids false positives from `"error": null`, `"isError": false`, or keywords
-    inside read-only skill manuals and document text.
-    """
+    """Structured tool error detection returning (is_error, concise_excerpt, committed_ok)."""
     if raw_output is None:
         return False, "", False
 
@@ -241,21 +314,24 @@ def classify_tool_output(tool_name: str, raw_output: Any) -> tuple[bool, str, bo
         data_ok = data.get("ok")
         data_err = data.get("error") if data.get("error") not in (None, False, "") else data.get("err")
         dcode = data.get("code")
-        exit_code = data.get("exit_code")
+        raw_ec = data.get("exit_code") if "exit_code" in data else unwrapped.get("exit_code")
+        exit_code = parse_exit_code(raw_ec)
         obs = data.get("observation") if isinstance(data.get("observation"), dict) else {}
         obs_is_err = obs.get("isError")
         obs_text = str(obs.get("text") or "")
         committed = ("outcome committed" in obs_text) or (ok is True and bool(data.get("updated")))
 
-        stderr_obj = unwrap_json(data.get("stderr_output"), max_depth=2) if data.get("stderr_output") else None
-        inner_err = ""
+        raw_stderr = data.get("stderr_output") or unwrapped.get("stderr_output")
+        stderr_obj = unwrap_json(raw_stderr, max_depth=2) if raw_stderr else None
+        inner_structured_err = ""
+        inner_plain_stderr = ""
         if isinstance(stderr_obj, dict):
             ec = stderr_obj.get("error_code") or stderr_obj.get("code")
             em = stderr_obj.get("error_message") or stderr_obj.get("message") or stderr_obj.get("error")
             if ec or em:
-                inner_err = f"{ec}: {em}" if (ec and em) else str(ec or em)
+                inner_structured_err = f"{ec}: {em}" if (ec and em) else str(ec or em)
         elif isinstance(stderr_obj, str) and stderr_obj.strip():
-            inner_err = stderr_obj.strip()
+            inner_plain_stderr = stderr_obj.strip()
 
         is_err = bool(
             ok is False
@@ -263,14 +339,19 @@ def classify_tool_output(tool_name: str, raw_output: Any) -> tuple[bool, str, bo
             or top_err
             or data_err
             or dcode == "forward-exec-failed"
-            or (isinstance(exit_code, int) and exit_code != 0)
+            or (exit_code is not None and exit_code != 0)
             or obs_is_err is True
-            or inner_err
+            or inner_structured_err
+            or (inner_plain_stderr and ok is not True and exit_code != 0)
         )
         if not is_err:
             return False, "", committed
 
-        detail = inner_err or (obs_text if obs_is_err is True else "") or str(top_err or data_err or dcode or "")
+        detail = (
+            inner_structured_err
+            or (obs_text if obs_is_err is True else "")
+            or str(top_err or data_err or inner_plain_stderr or dcode or "")
+        )
         if not detail:
             detail = json.dumps(unwrapped, ensure_ascii=False)
         excerpt = re.sub(r"\s+", " ", str(detail)).strip()[:200]
@@ -318,12 +399,67 @@ def classify_tool_output(tool_name: str, raw_output: Any) -> tuple[bool, str, bo
     return True, re.sub(r"\s+", " ", s).strip()[:200], False
 
 
+def detect_doc_error_text(tool_name: str, raw_output: Any) -> tuple[str, str] | None:
+    """Detect document-level Word field errors inside successful tool outputs (N1 + P1-6)."""
+    if raw_output is None or tool_name in MANUAL_TOOLS:
+        return None
+
+    unwrapped = unwrap_json(raw_output, max_depth=3)
+    surfaces: list[str] = []
+    if isinstance(unwrapped, dict):
+        data = unwrapped.get("data") if isinstance(unwrapped.get("data"), dict) else {}
+        obs = data.get("observation") if isinstance(data.get("observation"), dict) else {}
+        for candidate in (obs.get("text"), data.get("text"), data.get("result")):
+            if candidate not in (None, ""):
+                surfaces.append(
+                    candidate if isinstance(candidate, str) else json.dumps(candidate, ensure_ascii=False)
+                )
+        if not surfaces:
+            surfaces.append(json.dumps(unwrapped, ensure_ascii=False))
+    else:
+        surfaces.append(str(unwrapped))
+
+    for surface in surfaces:
+        m = DOC_ERROR_MARKER_RE.search(surface)
+        if m:
+            marker = re.sub(r"\s+", " ", m.group(0)).strip()
+            start = max(0, m.start() - 45)
+            end = min(len(surface), m.end() + 75)
+            excerpt = re.sub(r"\s+", " ", surface[start:end]).strip()[:160]
+            return marker, excerpt
+    return None
+
+
 def is_empty_companion_trace(spans: list[dict[str, Any]]) -> bool:
     return len(spans) == 1 and str(spans[0].get("operationName", "")).startswith("invoke_agent")
 
 
+def is_gateway_or_mirror_tool_span(
+    span: dict[str, Any],
+    tname: str,
+    inp: dict[str, Any],
+    td: dict[str, Any],
+    is_turn_child: bool,
+) -> bool:
+    """Identify non-agent gateway mirror & lifecycle pseudo-tool spans (P0-A)."""
+    if is_turn_child:
+        return False
+    svc = str((span.get("process") or {}).get("serviceName") or "")
+    call_id = str(td.get("gen_ai.tool.call.id") or "")
+    if svc in GATEWAY_SERVICES:
+        return True
+    if tname in LIFECYCLE_PSEUDO_TOOLS:
+        return True
+    if tname == "client_run_command" and "command" not in inp:
+        return True
+    if call_id and (call_id.isdigit() or call_id.startswith(("run_end_", "cop_", "source_resolve_"))):
+        return True
+    return False
+
+
 def analyze_trace_spans(tid: str, spans: list[dict[str, Any]]) -> dict[str, Any]:
-    span_by_id = {s.get("spanID"): s for s in spans if isinstance(s, dict) and s.get("spanID")}
+    dict_spans = [x for x in spans if isinstance(x, dict)]
+    span_by_id = {s.get("spanID"): s for s in dict_spans if s.get("spanID")}
     turn_ids = {sid for sid, sp in span_by_id.items() if str(sp.get("operationName", "")).startswith("agent_turn")}
 
     valid_chats: list[dict[str, Any]] = []
@@ -332,7 +468,7 @@ def analyze_trace_spans(tid: str, spans: list[dict[str, Any]]) -> dict[str, Any]
     dropped_bridge_spans = 0
     models: set[str] = set()
 
-    for s in sorted((x for x in spans if isinstance(x, dict)), key=lambda x: x.get("startTime", 0)):
+    for s in sorted(dict_spans, key=lambda x: safe_int(x.get("startTime"))):
         op = str(s.get("operationName", ""))
         td = tag_map(s)
         pids = parent_ids(s)
@@ -350,19 +486,24 @@ def analyze_trace_spans(tid: str, spans: list[dict[str, Any]]) -> dict[str, Any]
         elif op.startswith("execute_tool"):
             tname = str(td.get("gen_ai.tool.name") or op.replace("execute_tool ", "", 1))
             inp = parse_tool_input(td.get("gen_ai.tool.input"))
-            if tname == "client_run_command" and "command" not in inp and not is_turn_child:
+            if is_gateway_or_mirror_tool_span(s, tname, inp, td, is_turn_child):
                 dropped_bridge_spans += 1
                 continue
             valid_tools.append(s)
 
-    root = next((s for s in spans if isinstance(s, dict) and str(s.get("operationName", "")).startswith("invoke_agent")), None)
-    if root:
-        wall_start = int(root.get("startTime") or 0)
-        wall_end = wall_start + int(root.get("duration") or 0)
+    roots = [
+        s
+        for s in dict_spans
+        if str(s.get("operationName", "")).startswith("invoke_agent") and not parent_ids(s)
+    ] or [s for s in dict_spans if str(s.get("operationName", "")).startswith("invoke_agent")]
+    if roots:
+        root = min(roots, key=lambda x: safe_int(x.get("startTime")))
+        wall_start = safe_int(root.get("startTime"))
+        wall_end = wall_start + max(0, safe_int(root.get("duration")))
     else:
-        starts = [int(s.get("startTime") or 0) for s in spans if isinstance(s, dict)]
-        ends = [int(s.get("startTime") or 0) + int(s.get("duration") or 0) for s in spans if isinstance(s, dict)]
-        wall_start, wall_end = (min(starts), max(ends)) if starts else (0, 0)
+        starts = [safe_int(s.get("startTime")) for s in dict_spans]
+        ends = [safe_int(s.get("startTime")) + max(0, safe_int(s.get("duration"))) for s in dict_spans]
+        wall_start, wall_end = (min(starts), max(ends)) if dict_spans else (0, 0)
 
     return {
         "tid": tid,
@@ -374,6 +515,52 @@ def analyze_trace_spans(tid: str, spans: list[dict[str, Any]]) -> dict[str, Any]
         "dropped_wrapper_chats": dropped_wrapper_chats,
         "dropped_bridge_spans": dropped_bridge_spans,
         "models": sorted(models),
+    }
+
+
+def trace_has_business_spans(tid: str, spans: list[dict[str, Any]]) -> bool:
+    if not spans or is_empty_companion_trace(spans):
+        return False
+    info = analyze_trace_spans(tid, spans)
+    return bool(info["valid_chats"] or info["valid_tools"])
+
+
+def empty_session_result(dropped_empty: list[str], reported_duration_s: float | None) -> dict[str, Any]:
+    return {
+        "no_trace": True,
+        "business_traces": [],
+        "dropped_empty_traces": dropped_empty,
+        "dropped_bridge_spans": 0,
+        "dropped_wrapper_chats": 0,
+        "models": [],
+        "chat_turns": 0,
+        "tool_calls": 0,
+        "user_inputs": [],
+        "timing": {
+            "reported_duration_s": reported_duration_s,
+            "active_turn_wall_ms": 0.0,
+            "user_gap_ms": 0.0,
+            "tail_hang_ms": None,
+            "buckets_ms": {
+                "doccmd": 0.0,
+                "shell": 0.0,
+                "python": 0.0,
+                "other_tool": 0.0,
+                "llm_chat": 0.0,
+                "framework_idle": 0.0,
+            },
+        },
+        "tokens": {
+            "input_total": 0,
+            "cache_read_total": 0,
+            "output_total": 0,
+            "peak_turn_input": 0,
+        },
+        "channel_counts": {},
+        "signals": ["NO_TRACE_L4"],
+        "error_spans": [],
+        "doc_error_texts": [],
+        "timeline_compact": [],
     }
 
 
@@ -390,22 +577,25 @@ def analyze_session(trace_dir: Path, tids: list[str], reported_duration_s: float
         if is_empty_companion_trace(spans):
             dropped_empty.append(tid)
             continue
-        business.append(analyze_trace_spans(tid, spans))
+        info = analyze_trace_spans(tid, spans)
+        if not info["valid_chats"] and not info["valid_tools"]:
+            dropped_empty.append(tid)
+            continue
+        business.append(info)
 
     business.sort(key=lambda x: x["wall_start"])
     if not business:
-        return {"business_traces": [], "dropped_empty_traces": dropped_empty}
+        return empty_session_result(dropped_empty, reported_duration_s)
 
-    active_wall_ms = sum(b["wall_ms"] for b in business)
-    total_span_ms = max(0, business[-1]["wall_end"] - business[0]["wall_start"]) / 1000.0
-    user_gap_ms = 0.0
-    for i in range(1, len(business)):
-        gap = business[i]["wall_start"] - business[i - 1]["wall_end"]
-        if gap > 0:
-            user_gap_ms += gap / 1000.0
-    tail_hang_ms = 0.0
+    # P0-D: Use merged interval union so overlapping traces never distort timing
+    merged_biz = merge_interval_list([(b["wall_start"], b["wall_end"]) for b in business])
+    active_wall_ms = sum(max(0, e - s) for s, e in merged_biz) / 1000.0
+    total_span_ms = max(0, merged_biz[-1][1] - merged_biz[0][0]) / 1000.0
+    user_gap_ms = sum(max(0, merged_biz[i][0] - merged_biz[i - 1][1]) for i in range(1, len(merged_biz))) / 1000.0
+
+    tail_hang_ms: float | None = None
     if reported_duration_s is not None:
-        tail_hang_ms = max(0.0, reported_duration_s * 1000.0 - total_span_ms)
+        tail_hang_ms = round(max(0.0, reported_duration_s * 1000.0 - total_span_ms), 1)
 
     buckets_iv: dict[str, list[tuple[int, int]]] = {
         "doccmd": [],
@@ -417,12 +607,14 @@ def analyze_session(trace_dir: Path, tids: list[str], reported_duration_s: float
     all_work_iv: list[tuple[int, int]] = []
     channel_counts: dict[str, int] = {}
     error_spans: list[dict[str, Any]] = []
+    doc_error_texts: list[dict[str, Any]] = []
     timeline: list[str] = []
     signals: set[str] = set()
 
     ordered_chats: list[dict[str, Any]] = []
     for b in business:
         ordered_chats.extend(b["valid_chats"])
+    ordered_chats.sort(key=lambda x: safe_int(x.get("startTime")))
     user_inputs, had_interrupt = extract_session_user_inputs(ordered_chats)
     if had_interrupt:
         signals.add("USER_INTERRUPTED")
@@ -445,15 +637,15 @@ def analyze_session(trace_dir: Path, tids: list[str], reported_duration_s: float
         for c in b["valid_chats"]:
             chat_turns += 1
             td = tag_map(c)
-            in_tok = int(td.get("gen_ai.usage.input_tokens") or 0)
-            ca_tok = int(td.get("gen_ai.usage.cache_read.input_tokens") or 0)
-            out_tok = int(td.get("gen_ai.usage.output_tokens") or 0)
+            in_tok = safe_int(td.get("gen_ai.usage.input_tokens"))
+            ca_tok = safe_int(td.get("gen_ai.usage.cache_read.input_tokens"))
+            out_tok = safe_int(td.get("gen_ai.usage.output_tokens"))
             input_total += in_tok
             cache_total += ca_tok
             output_total += out_tok
             peak_turn_input = max(peak_turn_input, in_tok)
-            st = int(c.get("startTime") or 0)
-            iv = (st, st + int(c.get("duration") or 0))
+            st = safe_int(c.get("startTime"))
+            iv = (st, st + max(0, safe_int(c.get("duration"))))
             buckets_iv["llm_chat"].append(iv)
             all_work_iv.append(iv)
 
@@ -472,8 +664,8 @@ def analyze_session(trace_dir: Path, tids: list[str], reported_duration_s: float
             elif ch == "client:<invalid_command>":
                 signals.add("INVALID_COMMAND")
 
-            st = int(t.get("startTime") or 0)
-            dur = int(t.get("duration") or 0)
+            st = safe_int(t.get("startTime"))
+            dur = max(0, safe_int(t.get("duration")))
             iv = (st, st + dur)
             all_work_iv.append(iv)
             if tname == "client_run_command":
@@ -520,13 +712,29 @@ def analyze_session(trace_dir: Path, tids: list[str], reported_duration_s: float
             else:
                 prev_err_key = None
                 cur_err_streak = 0
-                timeline.append(f"{ch} ({dur_ms}ms) -> OK")
+                doc_err = detect_doc_error_text(tname, raw_out)
+                if doc_err is not None:
+                    marker, doc_excerpt = doc_err
+                    signals.add("DOC_ERROR_TEXT")
+                    doc_error_texts.append(
+                        {
+                            "tid": b["tid"],
+                            "span_id": t.get("spanID"),
+                            "channel": ch,
+                            "dur_ms": dur_ms,
+                            "marker": marker,
+                            "excerpt": doc_excerpt,
+                        }
+                    )
+                    timeline.append(f"{ch} ({dur_ms}ms) -> OK [DOC_ERR: {marker}]")
+                else:
+                    timeline.append(f"{ch} ({dur_ms}ms) -> OK")
 
     if max_err_streak >= 3:
         signals.add("SAME_ERROR_STREAK>=3")
     if peak_turn_input >= 150000:
         signals.add("HIGH_PEAK_TOKENS>=150K")
-    if tail_hang_ms >= 120000:
+    if tail_hang_ms is not None and tail_hang_ms >= 120000:
         signals.add("TAIL_HANG>=120S")
 
     buckets_ms = {k: round(merge_intervals_ms(v), 1) for k, v in buckets_iv.items()}
@@ -534,6 +742,7 @@ def analyze_session(trace_dir: Path, tids: list[str], reported_duration_s: float
     buckets_ms["framework_idle"] = round(max(0.0, active_wall_ms - work_union_ms), 1)
 
     return {
+        "no_trace": False,
         "business_traces": [b["tid"] for b in business],
         "dropped_empty_traces": dropped_empty,
         "dropped_bridge_spans": sum(b["dropped_bridge_spans"] for b in business),
@@ -546,7 +755,7 @@ def analyze_session(trace_dir: Path, tids: list[str], reported_duration_s: float
             "reported_duration_s": reported_duration_s,
             "active_turn_wall_ms": round(active_wall_ms, 1),
             "user_gap_ms": round(user_gap_ms, 1),
-            "tail_hang_ms": round(tail_hang_ms, 1),
+            "tail_hang_ms": tail_hang_ms,
             "buckets_ms": buckets_ms,
         },
         "tokens": {
@@ -558,6 +767,7 @@ def analyze_session(trace_dir: Path, tids: list[str], reported_duration_s: float
         "channel_counts": channel_counts,
         "signals": sorted(signals),
         "error_spans": error_spans,
+        "doc_error_texts": doc_error_texts,
         "timeline_compact": timeline,
     }
 
@@ -569,11 +779,40 @@ def resolve_sids_map(trace_dir: Path) -> dict[str, list[str]]:
             data = load_json(p)
             if isinstance(data, dict) and isinstance(data.get("map"), dict):
                 return data["map"]
-    return {}
+
+    inferred: dict[str, list[str]] = {}
+    for p in list_trace_files(trace_dir):
+        spans = load_json(p)
+        if not isinstance(spans, list):
+            continue
+        for s in spans:
+            if not isinstance(s, dict):
+                continue
+            td = tag_map(s)
+            cid = td.get("gen_ai.conversation.id") or td.get("session.id") or td.get("session_id")
+            if cid:
+                cid_str = str(cid)
+                lst = inferred.setdefault(cid_str, [])
+                if p.stem not in lst:
+                    lst.append(p.stem)
+                break
+    return inferred
+
+
+def resolve_case_tids(smap: dict[str, list[str]], case: dict[str, Any]) -> list[str]:
+    """Resolve trace IDs with sid -> tid fallback (P2-1)."""
+    sid = case.get("sid")
+    tid = case.get("tid")
+    if isinstance(tid, str) and tid.endswith(".txt"):
+        tid = tid[:-4]
+    if sid and smap.get(str(sid)):
+        return list(smap[str(sid)])
+    if tid:
+        return [str(tid)]
+    return []
 
 
 def resolve_alt_env_maps(trace_dir: Path) -> dict[str, dict[str, list[str]]]:
-    """Load optional probe session maps like _sessions_gray.json / _sessions_test.json."""
     out: dict[str, dict[str, list[str]]] = {}
     for p in sorted(trace_dir.glob("_sessions_*.json")):
         env_name = p.stem.replace("_sessions_", "", 1)
@@ -588,6 +827,7 @@ def classify_missing_case(
     primary_env: str,
     probed_envs: list[str],
     alt_maps: dict[str, dict[str, list[str]]],
+    empty_only_tids: list[str] | None = None,
 ) -> dict[str, Any]:
     idx = case.get("idx")
     sid = case.get("sid")
@@ -603,24 +843,35 @@ def classify_missing_case(
             "reason": "原清单未提供有效 session_id 或 trace_id",
         }
 
+    envs_checked = list(dict.fromkeys([primary_env, *probed_envs, *alt_maps.keys()]))
+    if empty_only_tids:
+        return {
+            "idx": idx,
+            "sid": sid,
+            "category": explicit_cat if explicit_cat in VALID_MISSING_CATEGORIES else "pre_session",
+            "probed_envs": envs_checked,
+            "reason": f"仅有伴生空 trace（{len(empty_only_tids)} 条，无业务 chat/tool span），按 L4 处理",
+        }
+
     for alt_env, amap in alt_maps.items():
-        if sid and amap.get(sid):
+        if sid and amap.get(str(sid)):
             envs = sorted(set([primary_env, *probed_envs, alt_env]))
             return {
                 "idx": idx,
                 "sid": sid,
                 "category": "not_in_env",
                 "probed_envs": envs,
-                "reason": f"主环境 {primary_env} 无记录，但在 {alt_env} 反查命中 {len(amap[sid])} 条 trace",
+                "reason": f"主环境 {primary_env} 无记录，但在 {alt_env} 反查命中 {len(amap[str(sid)])} 条 trace",
             }
 
-    envs_checked = list(dict.fromkeys([primary_env, *probed_envs, *alt_maps.keys()]))
     if explicit_cat in VALID_MISSING_CATEGORIES:
         cat = explicit_cat
     else:
         blob = " ".join(str(case.get(k) or "") for k in ("cat", "label", "claim"))
         dur = case.get("reported_duration_s")
-        is_cold = bool(COLD_START_HINT_RE.search(blob)) or (isinstance(dur, (int, float)) and 0 < dur <= 45 and "冷" in blob)
+        is_cold = bool(COLD_START_HINT_RE.search(blob)) or (
+            isinstance(dur, (int, float)) and 0 < dur <= 45 and "冷" in blob
+        )
         cat = "pre_session" if is_cold else "not_in_env"
 
     if cat == "pre_session":
@@ -647,6 +898,7 @@ def check_trace_dir_gates(
     exempted: list[str] = []
 
     files = list_trace_files(trace_dir)
+    file_tids = {p.stem for p in files}
     res_file = trace_dir / "_results.json"
     vlog = trace_dir / "_verify.log"
 
@@ -655,25 +907,40 @@ def check_trace_dir_gates(
         items = res.get("results", []) if isinstance(res, dict) else []
         if not items and files:
             errors.append("_results.json contains 0 result entries")
+        covered_tids: set[str] = set()
         for item in items:
+            if not isinstance(item, dict):
+                continue
+            tid = item.get("trace_id")
+            if tid and item.get("success") is not False:
+                covered_tids.add(str(tid))
             if not item.get("plaintext_ok") or item.get("residual", 0) != 0:
-                errors.append(f"results gate failed: {item.get('trace_id')} (residual={item.get('residual')})")
+                errors.append(f"results gate failed: {tid} (residual={item.get('residual')})")
             if item.get("encrypted") and not item.get("decrypted"):
-                errors.append(f"encrypted but not decrypted: {item.get('trace_id')}")
+                errors.append(f"encrypted but not decrypted: {tid}")
+        uncovered = sorted(file_tids - covered_tids)
+        if uncovered and not allow_missing_artifacts:
+            errors.append(f"disk trace file(s) not covered by _results.json: {uncovered[:5]} (total {len(uncovered)})")
+        elif uncovered:
+            warnings.append(f"disk trace file(s) not covered by _results.json [exempted]: {len(uncovered)}")
+            exempted.append("uncovered_results_json")
     elif files:
         msg = "_results.json missing (required by fetch-trace-cli gate)"
         if allow_missing_artifacts:
             warnings.append(f"{msg} [exempted]")
             exempted.append("missing_results_json")
-        elif len(files) > 50 or not vlog.is_file():
+        elif len(files) > 50 or (env in {"prod", "gray"} and not vlog.is_file()):
             errors.append(f"{msg}; pass --allow-missing-artifacts to exempt")
         else:
-            warnings.append(f"{msg} (<=50 batch stdout mode; _verify.log present)")
+            warnings.append(f"{msg} (<=50 batch stdout/test mode)")
 
     if vlog.is_file():
         txt = vlog.read_text(encoding="utf-8", errors="replace")
         if "零残留，结构与原始完全一致" not in txt:
             errors.append("_verify.log missing '零残留，结构与原始完全一致' confirmation")
+        m_cnt = re.search(r"文件数\s*:\s*(\d+)", txt)
+        if m_cnt and int(m_cnt.group(1)) < len(files):
+            warnings.append(f"_verify.log verified {m_cnt.group(1)} files < disk {len(files)} trace files")
     elif files and env in {"prod", "gray"}:
         msg = f"_verify.log missing for {env} environment"
         if allow_missing_artifacts:
@@ -683,7 +950,9 @@ def check_trace_dir_gates(
             errors.append(f"{msg}; pass --allow-missing-artifacts to exempt")
 
     unique_inputs: set[str] = set()
+    total_tool_input_spans = 0
     now_us = dt.datetime.now().timestamp() * 1_000_000
+
     for p in files:
         spans = load_json(p)
         if not isinstance(spans, list):
@@ -697,7 +966,7 @@ def check_trace_dir_gates(
         for s in spans:
             if not isinstance(s, dict):
                 continue
-            end_us = int(s.get("startTime") or 0) + int(s.get("duration") or 0)
+            end_us = safe_int(s.get("startTime")) + max(0, safe_int(s.get("duration")))
             if end_us > max_end_us:
                 max_end_us = end_us
             op = str(s.get("operationName", ""))
@@ -710,6 +979,7 @@ def check_trace_dir_gates(
                 if td.get("gen_ai.input.messages") or td.get("gen_ai.output.messages"):
                     has_plain_msg = True
             if td.get("gen_ai.tool.input"):
+                total_tool_input_spans += 1
                 unique_inputs.add(str(td["gen_ai.tool.input"])[:160])
 
         if file_enc_keys:
@@ -719,7 +989,9 @@ def check_trace_dir_gates(
         if has_chat_model and not has_plain_msg:
             errors.append(f"{p.name} has chat span but empty plaintext messages")
 
-    if len(files) > 1 and len(unique_inputs) <= 1:
+    if len(files) >= 5 and total_tool_input_spans >= 10 and len(unique_inputs) <= 1:
+        errors.append("gen_ai.tool.input unique value count <= 1 across >=5 trace files (decrypt cache collision)")
+    elif len(files) > 1 and total_tool_input_spans >= 2 and len(unique_inputs) <= 1:
         warnings.append("gen_ai.tool.input unique value count <= 1 across multiple trace files")
 
     return errors, warnings, exempted
@@ -727,7 +999,8 @@ def check_trace_dir_gates(
 
 def cmd_index(args: argparse.Namespace) -> int:
     trace_dir = Path(args.trace_dir)
-    cases_data = load_json(Path(args.cases))
+    cases_path = Path(args.cases)
+    cases_data = validate_cases_data(load_json(cases_path), cases_path)
     env = str(cases_data.get("env") or "prod")
     smap = resolve_sids_map(trace_dir)
     alt_maps = resolve_alt_env_maps(trace_dir)
@@ -750,30 +1023,36 @@ def cmd_index(args: argparse.Namespace) -> int:
     companion_empty: list[str] = []
     missing_out: list[dict[str, Any]] = []
 
-    for c in cases_data.get("cases", []):
+    for c in cases_data["cases"]:
         sid = c.get("sid")
         tid = c.get("tid")
-        tids = smap.get(sid, []) if sid else ([tid] if tid else [])
+        tids = resolve_case_tids(smap, c)
         present = [t for t in tids if t in file_tids]
-        owner_key = str(sid or tid or f"idx_{c.get('idx')}")
-        if sid:
-            trace_ids_out[sid] = present
+        owner_key = str(sid or (f"tid:{tid}" if tid else f"idx_{c['idx']}"))
+        if sid or tid:
+            trace_ids_out[owner_key] = present
         for t in present:
             if owner_key not in tid_owners.setdefault(t, []):
                 tid_owners[t].append(owner_key)
 
-        if not present:
-            m_entry = classify_missing_case(c, env, probed_envs, alt_maps)
+        business_present: list[str] = []
+        empty_present: list[str] = []
+        for t in present:
+            sp = load_json(trace_dir / f"{t}.txt")
+            if isinstance(sp, list) and trace_has_business_spans(t, sp):
+                business_present.append(t)
+            else:
+                empty_present.append(t)
+                if t not in companion_empty:
+                    companion_empty.append(t)
+
+        if not business_present:
+            m_entry = classify_missing_case(c, env, probed_envs, alt_maps, empty_only_tids=empty_present or None)
             missing_out.append(m_entry)
             if args.check and m_entry["category"] == "not_in_env" and len(m_entry["probed_envs"]) < 2:
                 warnings.append(
-                    f"case idx={c.get('idx')} sid={sid} marked not_in_env with only {m_entry['probed_envs']} checked; probe --env gray to confirm"
+                    f"case idx={c['idx']} sid={sid} marked not_in_env with only {m_entry['probed_envs']} checked; probe --env gray to confirm"
                 )
-        else:
-            for t in present:
-                sp = load_json(trace_dir / f"{t}.txt")
-                if isinstance(sp, list) and is_empty_companion_trace(sp) and t not in companion_empty:
-                    companion_empty.append(t)
 
     shared_traces = sorted(t for t, owners in tid_owners.items() if len(owners) > 1)
     index_obj: dict[str, Any] = {
@@ -802,8 +1081,7 @@ def cmd_index(args: argparse.Namespace) -> int:
     return 1 if errors else 0
 
 
-def fold_error_lines(error_spans: list[dict[str, Any]], limit: int = 10) -> list[str]:
-    """Fold consecutive identical errors and cap output lines."""
+def fold_error_lines(error_spans: list[dict[str, Any]], limit: int = 8) -> list[str]:
     if not error_spans:
         return []
     folded: list[tuple[dict[str, Any], int]] = []
@@ -825,6 +1103,22 @@ def fold_error_lines(error_spans: list[dict[str, Any]], limit: int = 10) -> list
     return lines
 
 
+def format_doc_error_lines(doc_errors: list[dict[str, Any]]) -> list[str]:
+    if not doc_errors:
+        return []
+    counts: dict[str, int] = {}
+    for d in doc_errors:
+        m = d["marker"]
+        counts[m] = counts.get(m, 0) + 1
+    summary = ", ".join(f"{k}×{v}" for k, v in counts.items())
+    first = doc_errors[0]
+    last = doc_errors[-1]
+    span_range = f"`{first['tid']}`:{first['span_id']}"
+    if len(doc_errors) > 1:
+        span_range += f" -> `{last['tid']}`:{last['span_id']}"
+    return [f"- 文档级错误文本: 共 {len(doc_errors)} 处工具成功返回仍含文档报错（{summary}；定位: {span_range}）"]
+
+
 def fold_timeline_lines(timeline: list[str], max_lines: int) -> list[str]:
     if not timeline or max_lines <= 0:
         return []
@@ -835,7 +1129,13 @@ def fold_timeline_lines(timeline: list[str], max_lines: int) -> list[str]:
     for item in timeline:
         ch, _, status = item.partition(" -> ")
         ch_name = ch.split(" (", 1)[0]
-        sig = f"{ch_name} -> {'ERR' if status.startswith('ERR') else 'OK'}"
+        if status.startswith("ERR"):
+            state_key = "ERR"
+        elif "[DOC_ERR:" in status:
+            state_key = "OK_DOC_ERR"
+        else:
+            state_key = "OK"
+        sig = f"{ch_name} -> {state_key}"
         if sig == cur_sig:
             cur_cnt += 1
         else:
@@ -858,28 +1158,38 @@ def fold_timeline_lines(timeline: list[str], max_lines: int) -> list[str]:
 
 
 def format_digest_markdown(idx: int, case: dict[str, Any], res: dict[str, Any]) -> str:
-    """Build a deterministic digest card strictly <= 60 lines."""
-    sid = case.get("sid")
+    """Build a deterministic digest card strictly <= 60 lines (P2-2 newline safe)."""
+    ident = case.get("sid") or case.get("tid") or "no_id"
+    label_one = re.sub(r"\s+", " ", str(case.get("label") or "")).strip()[:120]
     md: list[str] = [
-        f"# Case {idx}: {case.get('label', '')} (`{sid}`)",
+        f"# Case {idx}: {label_one} (`{ident}`)",
         (
             f"- 业务 trace: {len(res.get('business_traces', []))} 条 | "
             f"剔除空 trace: {len(res.get('dropped_empty_traces', []))} | "
             f"剔除桥接 span: {res.get('dropped_bridge_spans', 0)} | "
             f"剔除外层 chat: {res.get('dropped_wrapper_chats', 0)}"
         ),
-        (
-            f"- 轮次: {res.get('chat_turns', 0)} chat / {res.get('tool_calls', 0)} tool | "
-            f"错误数: {len(res.get('error_spans', []))} | "
-            f"模型: {','.join(res.get('models', [])) or 'N/A'} | "
-            f"信号: {','.join(res.get('signals', [])) or '无'}"
-        ),
     ]
+
+    if res.get("no_trace") or not res.get("business_traces"):
+        md.append("- ⚠️ 本环境无任何业务 trace，必须按 L4（外围异常）处理，严禁硬编模型/工具根因（分类详见 _index.json missing）")
+        if case.get("claim"):
+            claim_one = re.sub(r"\s+", " ", str(case["claim"])).strip()[:160]
+            md.append(f"- 清单原判: {claim_one}")
+        return "\n".join(md[:60]) + "\n"
+
+    md.append(
+        f"- 轮次: {res.get('chat_turns', 0)} chat / {res.get('tool_calls', 0)} tool | "
+        f"工具错误: {len(res.get('error_spans', []))} | 文档错误文本: {len(res.get('doc_error_texts', []))} | "
+        f"模型: {','.join(res.get('models', [])) or 'N/A'} | "
+        f"信号: {','.join(res.get('signals', [])) or '无'}"
+    )
     if res.get("timing"):
         tm = res["timing"]
         bk = tm["buckets_ms"]
+        tail_disp = f"{tm['tail_hang_ms']}" if tm.get("tail_hang_ms") is not None else "N/A(无上报耗时)"
         md.append(
-            f"- 耗时(ms): active={tm['active_turn_wall_ms']} gap={tm['user_gap_ms']} tail_hang={tm['tail_hang_ms']} | "
+            f"- 耗时(ms): active={tm['active_turn_wall_ms']} gap={tm['user_gap_ms']} tail_hang={tail_disp} | "
             f"doccmd={bk['doccmd']} shell={bk['shell']} py={bk['python']} other={bk['other_tool']} llm={bk['llm_chat']} idle={bk['framework_idle']}"
         )
     if res.get("tokens"):
@@ -901,7 +1211,8 @@ def format_digest_markdown(idx: int, case: dict[str, Any], res: dict[str, Any]) 
         md.append(f"- …（中间省略 {len(u_list) - 4} 轮用户输入，完整共 {len(u_list)} 轮见 JSON）")
         md.append(f"- 用户输入{len(u_list)}: {u_list[-1][:160]}")
 
-    md.extend(fold_error_lines(res.get("error_spans", []), limit=10))
+    md.extend(format_doc_error_lines(res.get("doc_error_texts", [])))
+    md.extend(fold_error_lines(res.get("error_spans", []), limit=8))
 
     budget = 59 - len(md)
     t_lines = fold_timeline_lines(res.get("timeline_compact", []), max(0, budget - 1))
@@ -915,21 +1226,20 @@ def format_digest_markdown(idx: int, case: dict[str, Any], res: dict[str, Any]) 
 
 def cmd_digest(args: argparse.Namespace) -> int:
     trace_dir = Path(args.trace_dir)
-    cases_data = load_json(Path(args.cases))
+    cases_path = Path(args.cases)
+    cases_data = validate_cases_data(load_json(cases_path), cases_path)
     smap = resolve_sids_map(trace_dir)
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     count = 0
     max_md_lines = 0
-    for c in cases_data.get("cases", []):
+    for c in cases_data["cases"]:
         idx = c["idx"]
-        sid = c.get("sid")
-        tid = c.get("tid")
-        tids = smap.get(sid, []) if sid else ([tid] if tid else [])
+        tids = resolve_case_tids(smap, c)
         res = analyze_session(trace_dir, tids, c.get("reported_duration_s"))
         res["idx"] = idx
-        res["sid"] = sid
+        res["sid"] = c.get("sid")
         res["label"] = c.get("label")
         dump_json(out_dir / f"case_{idx}.json", res)
 
@@ -945,38 +1255,55 @@ def cmd_digest(args: argparse.Namespace) -> int:
     return 0
 
 
+def resolve_cli_tids(trace_dir: Path, sid: str | None, norm_tid: str | None) -> list[str]:
+    if sid:
+        tids = resolve_sids_map(trace_dir).get(sid, [])
+        return [t for t in tids if (trace_dir / f"{t}.txt").is_file()]
+    if norm_tid:
+        return [norm_tid] if (trace_dir / f"{norm_tid}.txt").is_file() else []
+    return []
+
+
 def cmd_overview(args: argparse.Namespace) -> int:
-    trace_dir = Path(args.trace_dir)
-    if args.sid:
-        tids = resolve_sids_map(trace_dir).get(args.sid, [])
-    elif args.tid:
-        tids = [args.tid]
-    else:
-        print("ERROR: specify --sid or --tid")
+    trace_dir, norm_tid = normalize_target_dir_and_tid(args.trace_dir, args.tid)
+    if not (args.sid or norm_tid):
+        print("ERROR: specify --sid or --tid (or pass a <tid>.txt path)")
         return 2
-    res = analyze_session(trace_dir, tids)
+    tids = resolve_cli_tids(trace_dir, args.sid, norm_tid)
+    if not tids:
+        print("ERROR: no matching trace files found on disk")
+        return 2
+    res = analyze_session(trace_dir, tids, args.reported_duration_s)
     print(
         f"Traces={len(res.get('business_traces', []))} | Chats={res.get('chat_turns', 0)} | "
-        f"Tools={res.get('tool_calls', 0)} | Errors={len(res.get('error_spans', []))}"
+        f"Tools={res.get('tool_calls', 0)} | ToolErrs={len(res.get('error_spans', []))} | "
+        f"DocErrs={len(res.get('doc_error_texts', []))}"
     )
-    for line in res.get("timeline_compact", [])[:35]:
+    tl = res.get("timeline_compact", [])
+    for line in tl[:35]:
         print(line[: args.max_chars])
+    if len(tl) > 35:
+        print(f"... (另有 {len(tl) - 35} 步，完整轨迹见 digest JSON)")
     return 0
 
 
 def cmd_stats(args: argparse.Namespace) -> int:
-    trace_dir = Path(args.trace_dir)
-    tids = resolve_sids_map(trace_dir).get(args.sid, []) if args.sid else ([args.tid] if args.tid else [])
-    if not tids:
-        print("ERROR: no traces resolved")
+    trace_dir, norm_tid = normalize_target_dir_and_tid(args.trace_dir, args.tid)
+    if not (args.sid or norm_tid):
+        print("ERROR: specify --sid or --tid (or pass a <tid>.txt path)")
         return 2
-    res = analyze_session(trace_dir, tids)
+    tids = resolve_cli_tids(trace_dir, args.sid, norm_tid)
+    if not tids:
+        print("ERROR: no matching trace files found on disk")
+        return 2
+    res = analyze_session(trace_dir, tids, args.reported_duration_s)
     if args.json:
         dump_json(Path(args.json), res)
     summary = {
         "chat_turns": res.get("chat_turns", 0),
         "tool_calls": res.get("tool_calls", 0),
         "error_count": len(res.get("error_spans", [])),
+        "doc_error_text_count": len(res.get("doc_error_texts", [])),
         "user_input_turns": len(res.get("user_inputs", [])),
         "timing": res.get("timing"),
         "tokens": res.get("tokens"),
@@ -988,15 +1315,23 @@ def cmd_stats(args: argparse.Namespace) -> int:
 
 
 def cmd_inspect(args: argparse.Namespace) -> int:
-    p = Path(args.trace_dir) / f"{args.tid}.txt"
+    trace_dir, norm_tid = normalize_target_dir_and_tid(args.trace_dir, args.tid)
+    if not norm_tid:
+        raise TracekitError("必须指定 --tid（或传入 <tid>.txt 文件路径）")
+    p = trace_dir / f"{norm_tid}.txt"
     spans = load_json(p)
     if not isinstance(spans, list):
         raise TracekitError(f"{p} 不是合法的 span list")
     for s in spans:
         if isinstance(s, dict) and s.get("spanID") == args.span:
-            print(json.dumps(s, ensure_ascii=False, indent=2)[:4000])
+            out_str = json.dumps(s, ensure_ascii=False, indent=2)
+            if args.max_chars > 0 and len(out_str) > args.max_chars:
+                print(out_str[: args.max_chars])
+                print(f"... [TRUNCATED: total {len(out_str)} chars; omit --max-chars for full output]")
+            else:
+                print(out_str)
             return 0
-    print(f"Span {args.span} not found in {args.tid}")
+    print(f"Span {args.span} not found in {norm_tid}")
     return 1
 
 
@@ -1004,12 +1339,13 @@ def has_rc_token(text: str, rc_id: str) -> bool:
     return bool(re.search(rf"(?<![A-Za-z0-9]){re.escape(rc_id)}(?![0-9])", text))
 
 
-def parse_cases_md_sections(cases_md: str) -> tuple[list[int], dict[int, str], list[str]]:
-    """Parse `### <idx>.` or `### <start>~<end>.` headings and map idx -> section body."""
+def parse_cases_md_sections(cases_md: str) -> tuple[list[int], dict[int, str], set[int], list[str]]:
+    """Parse `### <idx>.` or `### <start>~<end>.` headings and track merged-range indices."""
     errors: list[str] = []
     matches = list(CASE_HEADING_RE.finditer(cases_md))
     seen_order: list[int] = []
     sections: dict[int, str] = {}
+    merged_idxs: set[int] = set()
 
     for i, m in enumerate(matches):
         start_idx = int(m.group(1))
@@ -1017,22 +1353,44 @@ def parse_cases_md_sections(cases_md: str) -> tuple[list[int], dict[int, str], l
         if end_idx < start_idx:
             errors.append(f"invalid descending case range heading: {m.group(0).strip()}")
             continue
+        if end_idx - start_idx > 50:
+            # Ignore non-case headings like `### 12-2026 附记`
+            continue
         sec_start = m.start()
         sec_end = matches[i + 1].start() if i + 1 < len(matches) else len(cases_md)
         body = cases_md[sec_start:sec_end]
+        is_range = end_idx > start_idx
         for idx in range(start_idx, end_idx + 1):
             if idx in sections:
                 errors.append(f"duplicate case idx {idx} in cases_md headings")
             seen_order.append(idx)
             sections[idx] = body
+            if is_range:
+                merged_idxs.add(idx)
 
     if seen_order != sorted(seen_order):
         errors.append("cases_md headings are not in strictly ascending order")
-    return seen_order, sections, errors
+    return seen_order, sections, merged_idxs, errors
+
+
+def check_number_qualifier_warnings(main_md: str) -> list[str]:
+    warns: list[str] = []
+    for lineno, line in enumerate(main_md.splitlines(), 1):
+        if BARE_PCT_RE.search(line) and not PCT_CONTEXT_RE.search(line):
+            warns.append(f"main_md line {lineno} contains percentage without visible denominator/context: {line.strip()[:80]}")
+    return warns
+
+
+def sanitize_cell(val: Any) -> Any:
+    if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
+        return ""
+    if isinstance(val, str):
+        return XML_ILLEGAL_CTRL_RE.sub("", val)
+    return val
 
 
 def write_xlsx_stdlib(xlsx_path: Path, headers: list[str], rows: list[list[Any]]) -> None:
-    """Zero-dependency minimal OOXML .xlsx writer fallback."""
+    """Zero-dependency minimal OOXML .xlsx writer fallback (XML 1.0 control-char safe)."""
     def col_ref(col_idx: int, row_idx: int) -> str:
         letters = ""
         n = col_idx
@@ -1045,7 +1403,8 @@ def write_xlsx_stdlib(xlsx_path: Path, headers: list[str], rows: list[list[Any]]
     row_xmls: list[str] = []
     for r_idx, r_vals in enumerate(all_rows, 1):
         cells: list[str] = []
-        for c_idx, val in enumerate(r_vals, 1):
+        for c_idx, raw_val in enumerate(r_vals, 1):
+            val = sanitize_cell(raw_val)
             ref = col_ref(c_idx, r_idx)
             if isinstance(val, (int, float)) and not isinstance(val, bool):
                 cells.append(f'<c r="{ref}"><v>{val}</v></c>')
@@ -1099,39 +1458,40 @@ def export_detail_tables(prefix: Path, headers: list[str], rows: list[list[Any]]
     csv_path = Path(f"{prefix}.csv")
     xlsx_path = Path(f"{prefix}.xlsx")
     csv_path.parent.mkdir(parents=True, exist_ok=True)
+    clean_rows = [[sanitize_cell(v) for v in r] for r in rows]
 
     with csv_path.open("w", encoding="utf-8-sig", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(headers)
-        writer.writerows(rows)
+        writer.writerows(clean_rows)
 
     try:
         import openpyxl  # type: ignore
         from openpyxl.styles import Font  # type: ignore
+    except ImportError:
+        write_xlsx_stdlib(xlsx_path, headers, clean_rows)
+        return csv_path, xlsx_path
 
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.title = "逐案根因明细"
-        ws.append(headers)
-        for cell in ws[1]:
-            cell.font = Font(bold=True)
-        for r in rows:
-            ws.append(r)
-        ws.freeze_panes = "A2"
-        wb.save(xlsx_path)
-    except Exception:
-        write_xlsx_stdlib(xlsx_path, headers, rows)
-
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "逐案根因明细"
+    ws.append(headers)
+    for cell in ws[1]:
+        cell.font = Font(bold=True)
+    for r in clean_rows:
+        ws.append(r)
+    ws.freeze_panes = "A2"
+    wb.save(xlsx_path)
     return csv_path, xlsx_path
 
 
-def load_digest_metrics(digests_dir: Path | None, trace_dir: Path, smap: dict[str, list[str]], case: dict[str, Any]) -> dict[str, Any]:
+def load_digest_metrics(
+    digests_dir: Path | None, trace_dir: Path, smap: dict[str, list[str]], case: dict[str, Any]
+) -> dict[str, Any]:
     idx = case["idx"]
     if digests_dir and (digests_dir / f"case_{idx}.json").is_file():
         return load_json(digests_dir / f"case_{idx}.json")
-    sid = case.get("sid")
-    tid = case.get("tid")
-    tids = smap.get(sid, []) if sid else ([tid] if tid else [])
+    tids = resolve_case_tids(smap, case)
     return analyze_session(trace_dir, tids, case.get("reported_duration_s"))
 
 
@@ -1139,40 +1499,76 @@ def cmd_verify(args: argparse.Namespace) -> int:
     cases_path = Path(args.cases)
     verdicts_path = Path(args.verdicts)
     trace_dir = Path(args.traces)
-    cases_data = load_json(cases_path)
+    cases_data = validate_cases_data(load_json(cases_path), cases_path)
     verdicts = load_json(verdicts_path)
+    if not isinstance(verdicts, dict) or not isinstance(verdicts.get("cases"), list) or not isinstance(verdicts.get("root_causes"), dict):
+        raise TracekitError(f"_verdicts.json 结构非法（须含 root_causes 对象与 cases 数组）: {verdicts_path}")
     idx_data = load_json(trace_dir / "_index.json")
-    main_md = Path(args.main_md).read_text(encoding="utf-8")
-    cases_md = Path(args.cases_md).read_text(encoding="utf-8")
+    if not isinstance(idx_data, dict):
+        raise TracekitError(f"_index.json 结构非法: {trace_dir / '_index.json'}")
+    main_p = Path(args.main_md)
+    cases_md_p = Path(args.cases_md)
+    if not main_p.is_file():
+        raise TracekitError(f"主报告文件不存在: {main_p}")
+    if not cases_md_p.is_file():
+        raise TracekitError(f"逐案报告文件不存在: {cases_md_p}")
+    main_md = main_p.read_text(encoding="utf-8")
+    cases_md = cases_md_p.read_text(encoding="utf-8")
 
     errors: list[str] = []
+    warnings: list[str] = []
     env = str(cases_data.get("env") or idx_data.get("env") or "prod")
 
     # 1. Trace directory gates & accounting identity
-    g_err, _, _ = check_trace_dir_gates(trace_dir, env, args.allow_missing_artifacts)
+    g_err, g_warn, _ = check_trace_dir_gates(trace_dir, env, args.allow_missing_artifacts)
     errors.extend(g_err)
+    warnings.extend(g_warn)
 
     files = list_trace_files(trace_dir)
+    file_tids = {p.stem for p in files}
     if len(files) != idx_data.get("unique_trace_files"):
         errors.append(
             f"disk trace files ({len(files)}) != _index.unique_trace_files ({idx_data.get('unique_trace_files')})"
         )
+    idx_tmap = idx_data.get("trace_ids")
+    if isinstance(idx_tmap, dict):
+        referenced_tids = {t for tids in idx_tmap.values() if isinstance(tids, list) for t in tids}
+        missing_on_disk = sorted(referenced_tids - file_tids)
+        if missing_on_disk:
+            errors.append(f"_index.trace_ids references trace files missing on disk: {missing_on_disk[:5]}")
+    else:
+        errors.append("_index.json trace_ids must be a dict mapping sid/key -> [tid...]")
+
     missing_idxs = {m.get("idx") for m in idx_data.get("missing", []) if isinstance(m, dict)}
     for m in idx_data.get("missing", []):
         if isinstance(m, dict) and m.get("category") not in VALID_MISSING_CATEGORIES:
             errors.append(f"_index.json missing entry idx={m.get('idx')} has invalid category: {m.get('category')}")
 
-    # 2. Contiguous 1..N case coverage across _cases.json, _verdicts.json, and cases_md
-    case_list = cases_data.get("cases", [])
+    # 2. Contiguous 1..N case coverage & dup_of_idx validation
+    case_list = cases_data["cases"]
+    case_meta = {c["idx"]: c for c in case_list}
     expected_idxs = [c["idx"] for c in case_list]
     n_cases = len(expected_idxs)
     if sorted(expected_idxs) != list(range(1, n_cases + 1)):
         errors.append(f"_cases.json idx must be contiguous 1..{n_cases}")
 
-    v_list = verdicts.get("cases", [])
+    for c in case_list:
+        dup = c.get("dup_of_idx")
+        if dup is not None:
+            if isinstance(dup, bool) or not isinstance(dup, int) or dup not in case_meta or dup >= c["idx"]:
+                errors.append(f"case {c['idx']} invalid dup_of_idx={dup}")
+            elif case_meta[dup].get("sid") != c.get("sid"):
+                errors.append(f"case {c['idx']} dup_of_idx={dup} sid mismatch")
+
     v_cases: dict[int, dict[str, Any]] = {}
-    for vc in v_list:
+    for pos, vc in enumerate(verdicts["cases"], 1):
+        if not isinstance(vc, dict):
+            errors.append(f"_verdicts.cases[{pos}] is not an object")
+            continue
         i = vc.get("idx")
+        if isinstance(i, bool) or not isinstance(i, int):
+            errors.append(f"_verdicts.cases[{pos}] has non-integer idx: {i!r}")
+            continue
         if i in v_cases:
             errors.append(f"duplicate case idx {i} in _verdicts.json")
         v_cases[i] = vc
@@ -1182,42 +1578,68 @@ def cmd_verify(args: argparse.Namespace) -> int:
         extra_v = sorted(set(v_cases.keys()) - set(expected_idxs))
         errors.append(f"idx mismatch between _cases and _verdicts: missing={missing_v} extra={extra_v}")
 
-    _, md_sections, md_sec_errs = parse_cases_md_sections(cases_md)
+    _, md_sections, merged_idxs, md_sec_errs = parse_cases_md_sections(cases_md)
     errors.extend(md_sec_errs)
     if set(expected_idxs) != set(md_sections.keys()):
         missing_md = sorted(set(expected_idxs) - set(md_sections.keys()))
         extra_md = sorted(set(md_sections.keys()) - set(expected_idxs))
         errors.append(f"cases_md heading coverage mismatch: missing={missing_md} extra={extra_md}")
 
+    # Load digests for L4 / table validation
+    digests_dir = Path(args.digests) if args.digests else (verdicts_path.parent / "_digests")
+    smap = resolve_sids_map(trace_dir)
+    digest_cache: dict[int, dict[str, Any]] = {}
+    for idx in expected_idxs:
+        digest_cache[idx] = load_digest_metrics(digests_dir if digests_dir.is_dir() else None, trace_dir, smap, case_meta[idx])
+        if digest_cache[idx].get("no_trace"):
+            missing_idxs.add(idx)
+
     # 3. Per-case evidence, three-state anchor/diff, falsifier, and cases_md closure
-    root_causes: dict[str, dict[str, Any]] = verdicts.get("root_causes", {})
+    root_causes: dict[str, dict[str, Any]] = verdicts["root_causes"]
     assigned_by_rc: dict[str, set[int]] = {rc_id: set() for rc_id in root_causes}
 
     for idx, vc in sorted(v_cases.items()):
+        cm = case_meta.get(idx, {})
         ev = vc.get("evidence_level")
         if ev not in VALID_EVIDENCE_LEVELS:
             errors.append(f"case {idx} invalid evidence_level: {ev}")
         if idx in missing_idxs and ev != "L4":
-            errors.append(f"case {idx} has no trace in _index.missing but evidence_level={ev} (must be L4)")
+            errors.append(f"case {idx} has no business trace but evidence_level={ev} (must be L4)")
+
+        if cm.get("sid") and vc.get("sid") and str(cm["sid"]) != str(vc["sid"]):
+            errors.append(f"case {idx} sid mismatch: _cases={cm['sid']} vs _verdicts={vc['sid']}")
+
+        if not str(vc.get("plain_cause") or "").strip():
+            errors.append(f"case {idx} missing plain_cause")
 
         falsifier = str(vc.get("falsifier") or "").strip()
         if len(falsifier) < 6:
             errors.append(f"case {idx} falsifier too short (<6 chars)")
 
         st = vc.get("claim_status")
+        has_source_claim = bool(str(cm.get("claim") or "").strip())
         if st not in VALID_CLAIM_STATUSES:
             errors.append(f"case {idx} invalid claim_status: {st}")
-        elif st == "confirmed" and not str(vc.get("claim_anchor") or "").strip():
-            errors.append(f"case {idx} confirmed without claim_anchor")
+        elif st == "no_claim" and has_source_claim:
+            errors.append(f"case {idx} has non-empty claim in _cases.json but marked no_claim")
+        elif st == "confirmed":
+            anchor = str(vc.get("claim_anchor") or "").strip()
+            if len(anchor) < 4 or anchor.lower() in BARE_CONFIRM_WORDS:
+                errors.append(f"case {idx} confirmed with missing or bare claim_anchor ('{anchor}')")
         elif st in {"corrected", "supplemented"} and not str(vc.get("claim_diff") or "").strip():
             errors.append(f"case {idx} {st} without claim_diff")
 
         pid = vc.get("primary_id")
         sids_rc = vc.get("secondary_ids") or []
+        if not isinstance(sids_rc, list):
+            errors.append(f"case {idx} secondary_ids must be a list")
+            sids_rc = []
         if not pid or pid not in root_causes:
             errors.append(f"case {idx} primary_id '{pid}' not found in root_causes")
         else:
             assigned_by_rc[pid].add(idx)
+        if pid in sids_rc or len(sids_rc) != len(set(sids_rc)):
+            errors.append(f"case {idx} duplicate root_cause id between primary_id/secondary_ids")
         for sec_id in sids_rc:
             if sec_id not in root_causes:
                 errors.append(f"case {idx} secondary_id '{sec_id}' not found in root_causes")
@@ -1226,62 +1648,92 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
         sec_body = md_sections.get(idx, "")
         if sec_body:
+            if idx in merged_idxs:
+                if ev != "L4":
+                    errors.append(f"case {idx} merged into range heading in cases_md but evidence_level={ev} (only L4 cold-start allowed)")
+                if not re.search(rf"(?m)(?:^[-*]\s*\*\*{idx}\.|(?:^|\s){idx}[.、])", sec_body):
+                    errors.append(f"case {idx} in merged range heading lacks individual item listing in cases_md")
             if pid and not has_rc_token(sec_body, pid):
                 errors.append(f"case {idx} section in cases_md missing primary_id token '{pid}'")
-            if st == "corrected" and ("修正" not in sec_body):
-                errors.append(f"case {idx} marked corrected but cases_md section lacks '修正' highlight")
+            for sec_id in sids_rc:
+                if not has_rc_token(sec_body, sec_id):
+                    errors.append(f"case {idx} section in cases_md missing secondary_id token '{sec_id}'")
+            if st == "corrected" and not re.search(r"(核验修正|\*\*修正\*\*|修正：|修正:)", sec_body):
+                errors.append(f"case {idx} marked corrected but cases_md section lacks '核验修正' highlight")
 
-    # 4. Root-cause bidirectional closure with main_md and case assignments
+    # 4. Root-cause bidirectional closure & evidence-rank monotonicity
     for rc_id, rc in sorted(root_causes.items()):
+        if not isinstance(rc, dict):
+            errors.append(f"root_cause {rc_id} is not an object")
+            continue
         if not re.match(r"^[ABCD][1-9]\d*$", rc_id):
             errors.append(f"invalid root_cause id format: {rc_id}")
         if rc.get("cat") != rc_id[:1]:
             errors.append(f"root_cause {rc_id} cat '{rc.get('cat')}' does not match prefix")
+        if not str(rc.get("title") or "").strip():
+            errors.append(f"root_cause {rc_id} missing title")
         rc_ev = rc.get("evidence_level")
         if rc_ev not in VALID_EVIDENCE_LEVELS:
             errors.append(f"root_cause {rc_id} invalid evidence_level: {rc_ev}")
         if not has_rc_token(main_md, rc_id):
             errors.append(f"root_cause {rc_id} missing from main_md (token boundary match)")
 
-        rc_cases = set(rc.get("cases") or [])
+        rc_cases_list = rc.get("cases") or []
+        if not rc_cases_list:
+            errors.append(f"root_cause {rc_id} has empty cases list (ghost root cause)")
+        if len(rc_cases_list) != len(set(rc_cases_list)):
+            errors.append(f"root_cause {rc_id} contains duplicate case indices")
+        rc_cases = set(rc_cases_list)
         if rc_cases != assigned_by_rc.get(rc_id, set()):
             errors.append(
                 f"root_cause {rc_id} bidirectional mismatch: root_causes.cases={sorted(rc_cases)} "
                 f"vs cases assigned={sorted(assigned_by_rc.get(rc_id, set()))}"
             )
-        if rc_cases and all(v_cases.get(i, {}).get("evidence_level") == "L4" for i in rc_cases) and rc_ev in {"L1", "L2"}:
-            errors.append(f"root_cause {rc_id} backed only by L4 cases cannot claim {rc_ev}")
+        if rc_cases and rc_ev in EV_RANK:
+            supporting_ranks = [
+                EV_RANK[v_cases[i]["evidence_level"]]
+                for i in rc_cases
+                if i in v_cases and v_cases[i].get("evidence_level") in EV_RANK
+            ]
+            if supporting_ranks and EV_RANK[rc_ev] < min(supporting_ranks):
+                errors.append(
+                    f"root_cause {rc_id} claims {rc_ev} stronger than its best supporting case (rank {min(supporting_ranks)})"
+                )
 
-    # 5. Quote length <= 200 chars and secret leak checks
-    for blk in FENCED_BLOCK_RE.findall(cases_md):
-        if len(blk.strip()) > 200:
-            errors.append(f"cases_md contains fenced block >200 chars ({len(blk.strip())} chars)")
-    for code_span in INLINE_CODE_RE.findall(cases_md):
-        if len(code_span.strip()) > 200:
-            errors.append(f"cases_md contains inline quote >200 chars ({len(code_span.strip())} chars)")
+    # 5. Quote length <= 200 chars in BOTH main_md and cases_md, qualifier warnings, secret scan
+    for doc_label, md_content in (("main_md", main_md), ("cases_md", cases_md)):
+        for blk in FENCED_BLOCK_RE.findall(md_content):
+            if len(blk.strip()) > 200:
+                errors.append(f"{doc_label} contains fenced block >200 chars ({len(blk.strip())} chars)")
+        stripped_md = FENCED_BLOCK_RE.sub("", md_content)
+        for code_span in INLINE_CODE_RE.findall(stripped_md):
+            if len(code_span.strip()) > 200:
+                errors.append(f"{doc_label} contains inline quote >200 chars ({len(code_span.strip())} chars)")
+        for bq_line in re.findall(r"(?m)^>\s*(.+)$", stripped_md):
+            if len(bq_line.strip()) > 200:
+                errors.append(f"{doc_label} contains blockquote >200 chars ({len(bq_line.strip())} chars)")
+    warnings.extend(check_number_qualifier_warnings(main_md))
+
     if SECRET_PAT.search(main_md) or SECRET_PAT.search(cases_md):
         errors.append("possible unredacted JWT/secret detected in markdown output")
 
-    # 6. Export 16-column .csv + .xlsx table (mandatory when >15 cases or --export-table given)
+    # 6. Export 16-column .csv + .xlsx table ONLY when verify has 0 errors (P1-7)
     export_prefix_str = args.export_table
     if not export_prefix_str and n_cases > 15:
         export_prefix_str = str(verdicts_path.parent / "逐案根因明细")
 
     exported_paths: tuple[Path, Path] | None = None
-    if export_prefix_str:
-        digests_dir = Path(args.digests) if args.digests else (verdicts_path.parent / "_digests")
-        smap = resolve_sids_map(trace_dir)
-        case_meta = {c["idx"]: c for c in case_list}
+    if export_prefix_str and not errors:
         rows: list[list[Any]] = []
-
         for idx in sorted(v_cases):
             vc = v_cases[idx]
-            cm = case_meta.get(idx, {})
-            dig = load_digest_metrics(digests_dir if digests_dir.is_dir() else None, trace_dir, smap, cm)
+            cm = case_meta[idx]
+            dig = digest_cache[idx]
             tm = dig.get("timing") or {}
             tk = dig.get("tokens") or {}
             active_s = round(float(tm.get("active_turn_wall_ms") or 0.0) / 1000.0, 2)
-            tail_s = round(float(tm.get("tail_hang_ms") or 0.0) / 1000.0, 2)
+            raw_tail = tm.get("tail_hang_ms")
+            tail_s: Any = round(float(raw_tail) / 1000.0, 2) if raw_tail is not None else ""
             pid = str(vc.get("primary_id") or "")
             rows.append(
                 [
@@ -1306,7 +1758,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
         exported_paths = export_detail_tables(Path(export_prefix_str), TABLE_HEADERS, rows)
 
     table_note = f" | exported={exported_paths[0].name},{exported_paths[1].name}" if exported_paths else ""
-    print(f"Verify finished: cases={len(v_cases)} | errors={len(errors)}{table_note}")
+    print(f"Verify finished: cases={len(v_cases)} | warnings={len(warnings)} | errors={len(errors)}{table_note}")
+    for w in warnings[:8]:
+        print(f"WARN: {w}")
     for e in errors[:15]:
         print(f"ERROR: {e}")
     return 1 if errors else 0
@@ -1322,7 +1776,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_idx.add_argument("--out")
     p_idx.add_argument("--check", action="store_true")
     p_idx.add_argument("--allow-missing-artifacts", action="store_true")
-    p_idx.add_argument("--probed-envs", default="", help="Comma-separated additional envs probed (e.g. gray,test)")
+    p_idx.add_argument("--probed-envs", default="", help="Comma-separated additional envs actually probed (e.g. gray)")
 
     p_dig = sub.add_parser("digest")
     p_dig.add_argument("trace_dir")
@@ -1333,18 +1787,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_ov.add_argument("trace_dir")
     p_ov.add_argument("--sid")
     p_ov.add_argument("--tid")
+    p_ov.add_argument("--reported-duration-s", type=float, default=None)
     p_ov.add_argument("--max-chars", type=int, default=200)
 
     p_st = sub.add_parser("stats")
     p_st.add_argument("trace_dir")
     p_st.add_argument("--sid")
     p_st.add_argument("--tid")
+    p_st.add_argument("--reported-duration-s", type=float, default=None)
     p_st.add_argument("--json")
 
     p_in = sub.add_parser("inspect")
     p_in.add_argument("trace_dir")
-    p_in.add_argument("--tid", required=True)
+    p_in.add_argument("--tid")
     p_in.add_argument("--span", required=True)
+    p_in.add_argument("--max-chars", type=int, default=0, help="0 = full JSON without truncation")
 
     p_vf = sub.add_parser("verify")
     p_vf.add_argument("--cases", required=True)

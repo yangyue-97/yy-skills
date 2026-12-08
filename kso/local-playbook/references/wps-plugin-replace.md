@@ -2,7 +2,7 @@
 
 **通用前置**：替换任何被 WPS 占用的文件前必须先 `Stop-Wps`，替换完用 `Restart-Wps -BuildDir`（构建版）或 `Restart-Wps`（安装版）重启验证。
 
-**替换已安装插件时额外一步**：先检测插件目录有没有该插件，若有 `__attr.plg`，**必须在替换之前**用 `Unlock-WpsAttrPlg` 解锁，否则 WPS 会按包内时间戳重新解压覆盖你的替换（见下节）。
+**替换下发插件时额外一步**：先检测插件目录有没有该插件，若有 `__attr.plg`，**必须在替换之前**用 `Unlock-WpsAttrPlg` 解锁，否则 WPS 会按包内时间戳重新解压覆盖你的替换（见下节）。
 
 ## 目标路径速查
 
@@ -12,12 +12,13 @@
 | 安装版 office6 | `InstallRoot\office6`；`InstallRoot` 读注册表 `HKLM:\SOFTWARE\kingsoft\Office\6.0\Common`（当前 `C:\Users\yangyue\AppData\Local\Kingsoft\WPS Office\12.1.0.29690`） |
 | web 前端加载项（webaddons） | `%APPDATA%\kingsoft\wps\webaddons`（当前只有 devtools.html） |
 | 源码里的前端插件 | `Coding\plugin_bundle\shell2\plugins\`（如 `kjsapidebugger\devtools.html`） |
+| **下发插件**（WPS 下发的插件包解压目录，含 `__attr.plg`） | `%APPDATA%\kingsoft\wps\addons\pool\win-i386\<插件名>_<版本>`，例：`kwpsblankgenerate_3.1.0.1081` |
 
 定位函数：`cdw office6` 直接跳到构建版 office6；`Open-WpsOffice6 -BuildDir [-ChildPath xx]` 资源管理器打开。
 
-## 替换已安装插件：先检测并解锁 `__attr.plg`
+## 替换下发插件：先检测并解锁 `__attr.plg`
 
-安装版插件目录里通常有 `__attr.plg`（DES 加密的 XML，记录 `time` / `version` / `url`）。WPS 用其中的 `time` 判断插件包是否需要重新解压覆盖：
+下发插件目录（`addons\pool\win-i386\<插件名>_<版本>`）里通常有 `__attr.plg`（DES 加密的 XML，记录 `time` / `version` / `url`）。WPS 用其中的 `time` 判断插件包是否需要重新解压覆盖：
 
 - 有 `__attr.plg` 且未解锁 → 手工替换的文件会被包内内容**覆盖回去**
 - 因此**替换之前**先检测、解锁

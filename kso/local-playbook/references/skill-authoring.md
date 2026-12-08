@@ -24,6 +24,16 @@
 4. 只扫一层：`skills/<name>/SKILL.md`；嵌套分组目录（如 `skills/group/<name>/`）不会被任何 agent 发现
 5. 不要在多个技能根放同名技能——三家优先级不同，行为会不一致且难排查
 
+## 外部安装器接入（如 REA）
+
+部分安装器（REA 的 `rea setup` 等）会拒绝把技能装进符号链接目录，且其 uninstall/update 会跳过链接——若放任其写穿 junction，会把外部内容写进本仓库。约定：
+
+1. **外部安装器一律装到真实根**（不在任何 git 仓库内的目录），如 `~/.claude/skills`、`~/.codex/skills`；绝不选中 `~/.agents/skills`、`~/.cursor/skills`、`~/.dsh/skills`（三者都是 junction）。
+2. 需要三家可见时，在 kso 里建**反向 junction**：`kso/<skill-name>` → 真实根里的技能目录。
+3. **必须在 `E:\yy-skills\.gitignore` 加 `kso/<skill-name>/`**——不加的话 git 会顺着 junction 把外部目录的内容提交进仓库（这是"污染 git 仓库"的第二种形态）。
+4. 只要注册不装技能：`rea setup --skill=false --yes`。
+5. 装完用 `rea doctor --client <client> --skill --json` 看 `identity.skill.state` 确认。
+
 ## 完成后
 
 ```powershell

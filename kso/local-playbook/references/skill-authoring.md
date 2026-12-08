@@ -1,8 +1,3 @@
----
-name: skill-authoring
-description: 创建或修改 agent 技能（SKILL.md）时的存放位置与格式规范。当用户要求"写个技能/新建 skill/改 skill/整理技能目录/发布技能"，或当前任务涉及创建、编辑、移动任何 SKILL.md 时使用。
----
-
 # 技能编写与存放规范
 
 ## 存放位置（先选对再动手）
@@ -14,6 +9,12 @@ description: 创建或修改 agent 技能（SKILL.md）时的存放位置与格�
 | 技能仓库型技能 | kso 里的 `cursor-cua`、`kos-exam-metrics`、`kos-exam-rootcause`、`wps-cpp-code-review` 是 junction，真实源在 `E:\repository\` 下对应仓库 | 修改请到真实源仓库改，不要在 junction 路径下直接改 |
 
 用户级技能只写 `~/.agents/skills`（或等价的 `~/.cursor/skills`、`~/.dsh/skills`，三者指向同一目录），不要写到其它用户目录；也不要"三处各存一份"。
+
+## 结构约定（本仓库的索引式写法）
+
+- 主 `SKILL.md` 只放：frontmatter + 任务→参考文件索引表 + 少量铁律；一个技能注入目录的只有这一段，控制 token
+- 细节放 `references/<主题>.md`，agent 按需读取；文件名用英文 kebab-case
+- 大而全的"本机手册"类内容一律并入 `local-playbook`，不要另起零散技能
 
 ## 格式红线（违反则至少一家加载不了）
 

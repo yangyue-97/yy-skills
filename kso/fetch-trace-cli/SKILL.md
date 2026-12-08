@@ -35,6 +35,11 @@ python -X utf8 $TOOL batch --report-dir <report 目录> --env prod --out trace_l
 # 通过 id 清单批量（推荐：几千条时用这个，--chunk 批量查 ES、--shards 并行解密）
 python -X utf8 $TOOL fetch --ids-file ids.txt --env prod --out trace_logs --shards 8
 
+# 按 session_id 拉（Cowork 会话只有 session_id 没有 trace_id 时用）：
+# 先按会话反查 trace（一个会话多次请求会有多条），映射落 <out>/_sessions.json，再走正常拉取解密
+python -X utf8 $TOOL fetch --sessions 12236536012472475 --env prod --out trace_logs
+python -X utf8 $TOOL fetch --sessions-file sids.txt --env prod --out trace_logs --shards 8
+
 # 需要「模型当时到底看到了什么」：解密后再回填完整 input.messages
 python -X utf8 $TOOL fetch <trace_id> --env prod --hydrate
 
@@ -150,6 +155,7 @@ node 侧自带退避重试，日志里 `限流 N` 属正常。
 | exit `3` + `needs_jwt` | JWT 没了 → `auth set-cookie` |
 | exit `3` + `needs_mfa` / 日志里有 `MFA 错误 N` | session 过期/被拒 → `auth mfa-send` + `auth mfa-verify` |
 | exit `1` + `No spans in env 'xxx'` | trace 不在这个环境，换 `--env`（test/gray/prod） |
+| exit `1` + `session 反查后没有任何 trace` | 会话不在这个环境，或会话建立前就失败（如冷启动网络异常）——换 `--env` 或确认 session_id；映射与 missing 清单见 `<out>/_sessions.json` |
 | `_msearch HTTP 403` | 用了 `_search`；ES 只开 `_msearch` |
 | 返回体乱码 | 服务端强制 gzip，脚本已按 `Content-Encoding` 解；自己在别的脚本里调要同样处理 |
 | `找不到 node` | 装 Node.js 18+，或设 `NODE_EXE` 指向 `node.exe` |
@@ -159,6 +165,7 @@ node 侧自带退避重试，日志里 `限流 N` 属正常。
 ## Agent 检查清单
 
 - [ ] 先问清是哪个环境；正式环境用 `--env prod`
+- [ ] 只有 session_id 时走 `--sessions` / `--sessions-file`（先反查再拉，映射在 `<out>/_sessions.json`；反查不到的会话逐条报 missing）
 - [ ] 已指定 `--out`；按轮次落 `analysis/traces/<轮次目录>/`（见仓库 AGENTS.md §9）
 - [ ] 失败时如实报 `needs_jwt` / `needs_mfa` / `residual`，不要用密文骨架冒充明文
 - [ ] 收尾回报 `output_file` 路径 + `span_count` + `residual=0`

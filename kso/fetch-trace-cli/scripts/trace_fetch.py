@@ -634,6 +634,61 @@ def load_ids_file(path: str) -> list[str]:
     return list(dict.fromkeys(ids))
 
 
+SESSION_ID_RE = re.compile(r"\d{10,64}")
+
+
+def load_sessions_file(path: str) -> list[str]:
+    """session_id 清单文件：格式同 --ids-file，token 须为 ≥10 位数字。"""
+    text = Path(path).expanduser().read_text(encoding="utf-8-sig", errors="replace")
+    sessions: list[str] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        for token in re.split(r"[,\t; ]+", line):
+            if SESSION_ID_RE.fullmatch(token):
+                sessions.append(token)
+    return list(dict.fromkeys(sessions))
+
+
+def resolve_session_traces(env: str, session_ids: list[str],
+                           window: int = 10000) -> tuple[dict[str, list[str]], list[str]]:
+    """session_id → trace_id 列表。
+
+    Cowork 会话的 trace 不带 traceID 索引入口，只能按 nested tags 反查
+    gen_ai.conversation.id / session_id；一个会话多次请求会有多条 trace。
+    返回 (sid→trace_id 列表, 该环境查不到的 sid 列表)。
+    """
+    mapping: dict[str, list[str]] = {}
+    missing: list[str] = []
+    for chunk in _chunks(list(session_ids), 10):
+        body = {
+            "size": window,
+            "query": {"bool": {"filter": [{"nested": {"path": "tags", "query": {"bool": {"filter": [
+                {"terms": {"tags.key": ["gen_ai.conversation.id", "session_id"]}},
+                {"terms": {"tags.value": chunk}},
+            ]}}}}]}},
+            "_source": ["traceID", "tags"],
+            "sort": [{"startTime": {"unmapped_type": "long"}}],
+        }
+        hits = common.es_msearch_query(env, body)
+        found: dict[str, set[str]] = {}
+        for hit in hits:
+            src = hit.get("_source") or {}
+            tid = src.get("traceID")
+            tags = {t.get("key"): t.get("value") for t in src.get("tags") or [] if isinstance(t, dict)}
+            conv = str(tags.get("gen_ai.conversation.id") or tags.get("session_id") or "")
+            if tid and conv:
+                found.setdefault(conv, set()).add(tid)
+        for sid in chunk:
+            tids = sorted(found.get(sid, ()))
+            if tids:
+                mapping[sid] = tids
+            else:
+                missing.append(sid)
+    return mapping, missing
+
+
 def _collect(args: argparse.Namespace, jwt: str, out: Path, raw_dir: Path) -> tuple[list[FetchResult], list[str], dict[str, Path]]:
     """第一阶段：拉 ES、落 _raw、判断是否需要解密。
 
@@ -812,8 +867,24 @@ def run_fetch(args: argparse.Namespace) -> int:
         args.trace_ids = ids
         print(f"从 {args.ids_file} 读到 {len(file_ids)} 个 trace_id（合并后 {len(ids)} 个）", file=sys.stderr)
 
-    if not (getattr(args, "trace_ids", None) or []):
-        print(json.dumps({"error": "没有 trace_id：用位置参数，或 --ids-file <清单文件>"}, ensure_ascii=False))
+    sessions_raw = [str(s).strip() for s in (getattr(args, "sessions", None) or [])]
+    if getattr(args, "sessions_file", None):
+        sessions_raw += load_sessions_file(args.sessions_file)
+        print(f"从 {args.sessions_file} 读到 {len(sessions_raw)} 个 session_id", file=sys.stderr)
+    sessions: list[str] = []
+    bad_sessions: list[str] = []
+    for s in dict.fromkeys(sessions_raw):
+        if SESSION_ID_RE.fullmatch(s):
+            sessions.append(s)
+        elif s:
+            bad_sessions.append(s)
+    if bad_sessions:
+        print(json.dumps({"error": "session_id 必须是 ≥10 位数字: " + ", ".join(bad_sessions[:5])},
+                         ensure_ascii=False))
+        return 2
+    if not (getattr(args, "trace_ids", None) or []) and not sessions:
+        print(json.dumps({"error": "没有输入：用位置参数 / --ids-file 给 trace_id，或 --sessions / --sessions-file 给 session_id"},
+                         ensure_ascii=False))
         return 2
 
     try:
@@ -828,6 +899,38 @@ def run_fetch(args: argparse.Namespace) -> int:
     dec_dir = out / "_dec"
     out.mkdir(parents=True, exist_ok=True)
 
+    session_file: Path | None = None
+    if sessions:
+        try:
+            session_map, session_missing = resolve_session_traces(args.env, sessions, window=args.window)
+        except common.JwtError as exc:
+            print(JWT_PROMPT, file=sys.stderr)
+            print(json.dumps({"needs_jwt": True, "error": str(exc)}, ensure_ascii=False))
+            return 3
+        except (TraceFetchError, RuntimeError) as exc:
+            print(json.dumps({"error": str(exc), "success": False}, ensure_ascii=False))
+            return 1
+        session_file = out / "_sessions.json"
+        write_json(session_file, {
+            "env": args.env,
+            "resolved_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "sessions": sessions,
+            "map": session_map,
+            "missing": session_missing,
+        }, indent=2)
+        resolved_tids = [t for s in sessions for t in session_map.get(s, [])]
+        args.trace_ids = list(dict.fromkeys(list(getattr(args, "trace_ids", []) or []) + resolved_tids))
+        print(f"session 反查：{len(sessions)} 个 → {len(set(resolved_tids))} 条 trace"
+              f"（该环境查不到 {len(session_missing)} 个），映射见 {session_file}", file=sys.stderr)
+        for sid in session_missing:
+            print(f"  session {sid}: 此环境无 trace（换 --env 或确认 id）", file=sys.stderr)
+
+    if not (getattr(args, "trace_ids", None) or []):
+        print(json.dumps({"error": "session 反查后没有任何 trace：换 --env 或确认 session_id",
+                          "sessions_file": str(session_file) if session_file else None},
+                         ensure_ascii=False))
+        return 1
+
     try:
         results, need_decrypt, raw_paths = _collect(args, jwt, out, raw_dir)
     except common.JwtError as exc:
@@ -840,6 +943,8 @@ def run_fetch(args: argparse.Namespace) -> int:
 
     by_tid = {r.trace_id: r for r in results}
     extra: dict = {"env": args.env, "out": str(out)}
+    if session_file is not None:
+        extra["sessions_file"] = str(session_file)
 
     if need_decrypt:
         if dec_dir.exists():
@@ -1115,6 +1220,9 @@ def build_parser() -> argparse.ArgumentParser:
     f = sub.add_parser("fetch", parents=[shared], help="Fetch one or more trace IDs")
     f.add_argument("trace_ids", nargs="*", help="trace_id 列表（也可以用 --ids-file）")
     f.add_argument("--ids-file", help="id 清单文件：每行一个或空格/逗号分隔，空行与 # 注释忽略")
+    f.add_argument("--sessions", nargs="*", default=[],
+                   help="session_id 列表（≥10 位数字）：先按会话反查 trace 再拉取，映射落 <out>/_sessions.json")
+    f.add_argument("--sessions-file", help="session_id 清单文件（格式同 --ids-file，token 须为 ≥10 位数字）")
 
     b = sub.add_parser("batch", parents=[shared], help="Scan report dir for trace_id lines")
     b.add_argument("--report-dir", required=True)

@@ -219,14 +219,9 @@ def whoami():
 
 
 # ---------------- ES ----------------
-def es_msearch(env: str, trace_ids: list[str], size: int = 10000,
-               must_not: list | None = None, timeout: int = 180) -> list[dict]:
-    """ES 只允许 POST /_msearch（/_search 对 gf_viewer 是 403）。返回 hits 数组。"""
+def es_msearch_query(env: str, body: dict, timeout: int = 180) -> list[dict]:
+    """用完整 ES body 走 _msearch（session_id 反查等非 traceID 查询共用）。返回 hits 数组。"""
     cfg = ENVS[env]
-    query: dict = {"bool": {"filter": [{"terms": {"traceID": list(trace_ids)}}]}}
-    if must_not:
-        query["bool"]["must_not"] = must_not
-    body = {"size": size, "query": query, "sort": [{"startTime": {"unmapped_type": "long"}}]}
     nd = json.dumps({"index": cfg["index"], "ignore_unavailable": True}) + "\n" + json.dumps(body) + "\n"
     st, raw, _ = _req(f"/api/datasources/proxy/uid/{cfg['uid']}/_msearch", data=nd.encode(), method="POST",
                       headers={"Content-Type": "application/x-ndjson"}, timeout=timeout)
@@ -248,8 +243,17 @@ def es_msearch(env: str, trace_ids: list[str], size: int = 10000,
     resp = payload["responses"][0]
     if isinstance(resp, dict) and resp.get("error"):
         raise RuntimeError("ES error: " + json.dumps(resp["error"], ensure_ascii=False)[:400])
-    hits = ((resp.get("hits") or {}).get("hits") or [])
-    return hits
+    return ((resp.get("hits") or {}).get("hits") or [])
+
+
+def es_msearch(env: str, trace_ids: list[str], size: int = 10000,
+               must_not: list | None = None, timeout: int = 180) -> list[dict]:
+    """ES 只允许 POST /_msearch（/_search 对 gf_viewer 是 403）。按 traceID 检索，返回 hits 数组。"""
+    query: dict = {"bool": {"filter": [{"terms": {"traceID": list(trace_ids)}}]}}
+    if must_not:
+        query["bool"]["must_not"] = must_not
+    body = {"size": size, "query": query, "sort": [{"startTime": {"unmapped_type": "long"}}]}
+    return es_msearch_query(env, body, timeout=timeout)
 
 
 # ---------------- decrypt session（MFA） ----------------

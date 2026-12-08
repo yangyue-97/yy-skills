@@ -2,6 +2,8 @@
 
 **通用前置**：替换任何被 WPS 占用的文件前必须先 `Stop-Wps`，替换完用 `Restart-Wps -BuildDir`（构建版）或 `Restart-Wps`（安装版）重启验证。
 
+**替换已安装插件时额外一步**：先检测插件目录有没有该插件，若有 `__attr.plg`，**必须在替换之前**用 `Unlock-WpsAttrPlg` 解锁，否则 WPS 会按包内时间戳重新解压覆盖你的替换（见下节）。
+
 ## 目标路径速查
 
 | 用途 | 路径 |
@@ -12,6 +14,36 @@
 | 源码里的前端插件 | `Coding\plugin_bundle\shell2\plugins\`（如 `kjsapidebugger\devtools.html`） |
 
 定位函数：`cdw office6` 直接跳到构建版 office6；`Open-WpsOffice6 -BuildDir [-ChildPath xx]` 资源管理器打开。
+
+## 替换已安装插件：先检测并解锁 `__attr.plg`
+
+安装版插件目录里通常有 `__attr.plg`（DES 加密的 XML，记录 `time` / `version` / `url`）。WPS 用其中的 `time` 判断插件包是否需要重新解压覆盖：
+
+- 有 `__attr.plg` 且未解锁 → 手工替换的文件会被包内内容**覆盖回去**
+- 因此**替换之前**先检测、解锁
+
+步骤：
+
+1. **检测插件目录是否存在该插件**：`%APPDATA%\kingsoft\wps\addons\pool\win-i386\<插件名>_<版本>`（例：`kwpsblankgenerate_3.1.0.1081`）。
+   构建版的 `<构建目录>\wps_build\WPSOffice\office6\addons\<插件名>` 只是编译产物落点（dll/pdb/run.ini），**没有** `__attr.plg`，不需要解锁。
+2. 目录里有 `__attr.plg` 就先解锁（等价于 `WPSAttrPlgUnlocker.exe`；默认生成 `__attr.plg.bak`，已存在则不覆盖）：
+
+   ```powershell
+   cd "$env:APPDATA\kingsoft\wps\addons\pool\win-i386\<插件名>_<版本>"
+   Get-WpsAttrPlg      # 可选：确认当前 time / version
+   Unlock-WpsAttrPlg   # 解锁；-NoBackup 跳过备份，-Time 可指定/还原时间
+   ```
+
+3. 再按下节流程 `Stop-Wps` → 替换 → `Restart-Wps` 验证。
+
+批量处理时先空跑再执行：
+
+```powershell
+Get-ChildItem "$env:APPDATA\kingsoft\wps\addons\pool" -Recurse -Filter __attr.plg | Unlock-WpsAttrPlg -WhatIf
+Get-ChildItem "$env:APPDATA\kingsoft\wps\addons\pool" -Recurse -Filter __attr.plg | Unlock-WpsAttrPlg
+```
+
+`Get-WpsAttrPlg` / `Unlock-WpsAttrPlg` 定义在 `utils.ps1`（提交 `ab30603`）。
 
 ## 典型流程：替换构建产物里的 DLL / 资源
 

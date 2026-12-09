@@ -52,10 +52,11 @@ python -X utf8 $EK calibrate `
   --out "<out_dir>/calibration/calibration_report.json"
 ```
 
-**必须同时满足以下 3 条红线（否则退出码 1，禁止交付）**：
+**必须同时满足以下 3 条红线（否则退出码 1，禁止交付；阈值可通过 `--max-baseline-score` / `--max-negative-score` 按题调整）**：
 1. **`golden` 满分且零错误**：`golden.total_score == 100` 且所有评分点 `passed=True`、`error_msg is None`；
-2. **`negative`（含所有 `--extra-negative`）必须扣分**：`negative.total_score < 100`（默认要求 `<= 85` 或在故障核心点上明确 `passed=False`）；
-3. **`baseline` 必须低分**：`baseline.total_score < golden.total_score`（默认要求 `<= 50`，防止“未作答也能拿高分”）。
+2. **`negative`（含所有 `--extra-negative name:path`）必须显著扣分**：`total_score < 100` 且 `<= --max-negative-score`（默认 `85`）；
+3. **`baseline` 必须低分**：`baseline.total_score < golden.total_score` 且 `<= --max-baseline-score`（默认 `50`，防止“未作答也能拿高分”）。
+4. **防过期防篡改**：`calibration_report.json` 会记录 `xml_sha256` 与各文档 `sha256`，修改 `Scoring.xml` 或主样张后必须重跑 `calibrate`，否则 `verify-bundle` 会直接拦截。
 
 ## 3. 交付前整包审计
 

@@ -12,9 +12,9 @@ python -X utf8 $EK extract "<trace_dir>" --tid <trace_id> --out "<out_dir>/calib
 ```
 
 `_spec.json` 自动产出：
-- 按时间排序的完整 `user_inputs`（保留每轮用户原话，过滤 `role != "user"` 与空伴生 trace）；
-- 工具通道分布、报错 span 列表、`doc_error_texts`（如 `!语法错误，)`、`错误!未定义书签。`）、关键信号（`HAS_RPC_32071_DEADLOCK`、`HAS_RPC_32073_TIMEOUT` 等）；
-- 自动识别的**文档结构线索**（多表格、合并单元格、复杂域、书签/目录、批注/保护等）及初判准入级别。
+- 按时间排序的完整 `original_user_inputs`（保留每轮用户原话，过滤 `role != "user"` 与空伴生 trace）；
+- 工具通道分布 `channel_counts`、报错样本 `error_spans_sample`（前 12 条）、`doc_error_texts`（如 `!语法错误，)`、`错误!未定义书签。`）、关键信号（`HAS_RPC_32071_DEADLOCK`、`HAS_RPC_32073_TIMEOUT` 等）；
+- 自动识别的**文档结构线索** `structure_clues`（仅扫描真实文档读写工具 span，自动排除 `load_skill` / `jsapi_wiki` / `jsapisearch` 与 help 输出）及初判 `reproducibility_tier`（命中 `Tier C` 时退出码统一为 `1`）。
 
 对关键报错 span 或文档读取输出，用 `cowork-trace-analysis/scripts/tracekit.py inspect <trace_dir> --tid <tid> --span <span_id>` 精确下钻。
 

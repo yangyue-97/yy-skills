@@ -52,13 +52,13 @@
 - **客观可判分**：把线上模糊口语（如“帮我修一下”“排得好看点”）补齐为可核验的验收口径（如“保留两位小数”“保留公式域、不破坏原表结构”）；
 - **绝不泄题**：禁止在 Query 中暗示具体解法（例如不要提示“改用 `SUM(ABOVE)`”或“用 `jsrunner`”）。
 
-### 3.2 多轮切分规范（对齐 `cowork_runner/operation_prompts.py`）
-- 顶层轮次用连续编号 `（1）...`、`（2）...` 开头（行首或句末标点后生效）；
-- 单轮题也建议统一以 `（1）` 开头；
+### 3.2 多轮切分规范（对齐 `cowork_runner/runner/exam_cowork/operation_prompts.py`）
+- 顶层轮次用连续编号 `（1）...`、`（2）...` 开头（行首或句末标点后生效，首轮编号必须为 `1`）；
+- 单轮题也**必须**以行首 `（1）` 开头（与 `operation_prompts.py` 切分器一致）；
 - 编号后的细项用 `①`、`②` 或分号连接，不要拆出不连续的 `（N）`；引号内的编号（如 `“附件（1）”`）会被保留为字面文本。
 
 ### 3.3 校验命令
 ```powershell
-python -X utf8 $EK check-query "<out_dir>/runner_files/ExamRequirements.txt" --expected-turns 1
+python -X utf8 $EK check-query "<out_dir>/runner_files/ExamRequirements.txt" --expected-turns 1 --forbid-terms "原始单位名,原始人名"
 ```
 确认切分轮数与预期一致、编码为 UTF-8 无 BOM、且无敏感词或凭据残留。

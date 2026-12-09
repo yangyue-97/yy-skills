@@ -371,15 +371,33 @@ def build_layer_mappings(
             raise FixkitError(f"Layer 1 需要配置有效的 repos.skills_src (当前: {src})")
         if not dst:
             raise FixkitError("Layer 1 需要配置 wps.runtime_skills_dir")
+        all_files = iter_deployable_files(src.resolve())
         mappings.append(
             {
                 "label": "runtime_skills",
                 "is_pool": False,
                 "src_dir": src.resolve(),
                 "dst_dir": dst,
-                "files": iter_deployable_files(src.resolve()),
+                "files": all_files,
             }
         )
+        # When kcoworkdockskills plugin is distributed in addon_pool_root, WPS loads skills
+        # from <pool>/<arch>/kcoworkdockskills_*/skills (protected by __attr.plg).
+        pool_dirs = find_pool_plugin_dirs(eff["addon_pool_root"], "kcoworkdockskills")
+        if not pool_dirs:
+            notes.append("addon_pool_root 下未发现 kcoworkdockskills_* 目录（仅同步 runtime_skills_dir）")
+        else:
+            for pd in pool_dirs:
+                mappings.append(
+                    {
+                        "label": f"pool:{pd.parent.name}/{pd.name}/skills",
+                        "is_pool": True,
+                        "pool_dir": pd,
+                        "src_dir": src.resolve(),
+                        "dst_dir": pd / "skills",
+                        "files": all_files,
+                    }
+                )
     elif layer == 2:
         src = eff["kwpsapiex_src"]
         office6 = eff["target_office6"]
@@ -614,6 +632,10 @@ def cmd_init_env(args: argparse.Namespace) -> int:
     print(f"  target_office6     : {eff['target_office6']}")
     print(f"  addon_pool_root    : {eff['addon_pool_root']}")
     print(f"  runtime_skills_dir : {eff['runtime_skills_dir']}")
+    dock_pools = find_pool_plugin_dirs(eff["addon_pool_root"], "kcoworkdockskills")
+    apiex_pools = find_pool_plugin_dirs(eff["addon_pool_root"], "kwpsapiex")
+    print(f"  pool_dock_skills   : {[str(p / 'skills') for p in dock_pools] if dock_pools else '(none)'}")
+    print(f"  pool_kwpsapiex     : {[str(p) for p in apiex_pools] if apiex_pools else '(none)'}")
     print(f"  kos_repo_root      : {eff['kos_repo_root']}")
     print(f"  cowork_runner_dir  : {eff['cowork_runner_dir']}")
     print(f"  score_engine_dir   : {eff['score_engine_dir']}")
@@ -700,12 +722,17 @@ def cmd_deploy(args: argparse.Namespace) -> int:
 
     # 2. Check __attr.plg unlock requirement on pool targets
     unlocker = eff["attr_plg_unlocker"]
+    unlocked_attr_plgs: set[Path] = set()
     for m in mappings:
         if m["is_pool"]:
-            attr_plg = m["dst_dir"] / "__attr.plg"
+            pool_dir: Path = m.get("pool_dir") or m["dst_dir"]
+            attr_plg = pool_dir / "__attr.plg"
+            if attr_plg in unlocked_attr_plgs:
+                continue
             if attr_plg.is_file() and not args.skip_unlock:
                 if args.dry_run:
                     print(f"[DRY-RUN] Pool dir contains __attr.plg (will unlock): {attr_plg}")
+                    unlocked_attr_plgs.add(attr_plg)
                 else:
                     if not unlocker or not unlocker.is_file():
                         raise FixkitError(
@@ -717,6 +744,7 @@ def cmd_deploy(args: argparse.Namespace) -> int:
                     if r_u.returncode != 0:
                         raise FixkitError(f"解锁 __attr.plg 失败 ({attr_plg}): {r_u.stderr or r_u.stdout}")
                     print(f"Unlocked: {attr_plg}")
+                    unlocked_attr_plgs.add(attr_plg)
 
     if args.dry_run:
         for m in mappings:

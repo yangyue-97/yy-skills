@@ -923,6 +923,7 @@ def evaluate_scoring_xml(
                     errors.append(f"[ScoreId={sid or idx}] {perr}")
 
     summary["full_score_sum"] = round(total_score, 6)
+    summary["score_ids"] = sorted(seen_ids)
     if mrg_list and not math.isclose(total_score, 100.0, abs_tol=1e-4):
         errors.append(f"FullScore 总和必须为 100，当前为 {total_score:g}")
 
@@ -1272,13 +1273,22 @@ def cmd_verify_bundle(args: argparse.Namespace) -> int:
                 if ns >= 100.0 or ns > max_n:
                     errors.append(f"calibration_report.json 中 {label} 未显著扣分: {ns} (上限 {max_n})")
 
-    # 5. README check
+    # 5. README check (existence, desensitization, and explicit scoring-point explanation)
     if not readme_path.is_file() or not readme_path.read_text(encoding="utf-8").strip():
         errors.append("缺少人工审阅卡 README.md")
     else:
         rtxt = readme_path.read_text(encoding="utf-8")
         if SECRET_RE.search(rtxt):
             errors.append("README.md 疑似包含未脱敏凭据/JWT")
+        score_ids = x_sum.get("score_ids") or []
+        missing_sids = [sid for sid in score_ids if sid not in rtxt]
+        if missing_sids:
+            errors.append(
+                f"README.md 未完整说明评分点（缺少 ScoreId: {missing_sids}），"
+                "必须逐项写明每个评分点评价了什么点及具体怎么评"
+            )
+        if not any(k in rtxt for k in ("评分标准", "评分点", "评分细则", "判分", "怎么评")):
+            errors.append("README.md 缺少评分标准说明章节，必须写明评价了什么点及具体判分规则")
 
     print(f"Bundle verify ({bundle.name}): warnings={len(warnings)} | errors={len(errors)}")
     for w in warnings:

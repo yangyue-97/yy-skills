@@ -21,6 +21,7 @@ description: 从 WPS 端内灵犀（Cowork / lingxiclaw）线上会话 trace 复
 4. **Query 必须客观可判分且不泄题**：保留原 trace 触发问题的核心路径，不提示具体技术解法；多轮指令严格按 `（1）...（2）...` 编排并过 `evalkit.py check-query` 切分与敏感词校验。
 5. **评分路径必查 `data-json`，严禁拍脑袋**：`Scoring.xml` 所有 `Para` 路径与 `FullScore == 100` 必过 `evalkit.py check-path`。
 6. **不过三态双向校准不交付**：必过 `evalkit.py calibrate`（调用本地 `word_score` 引擎实测：`golden == 100` 且零引擎错误，`negative` 与 `baseline` 在任务项上必须失分）与 `evalkit.py verify-bundle` 整包审计。
+7. **交付必写明评分细则（评价了什么点、怎么评）**：无论在复现包 `README.md` 还是面向用户的交付回复中，都必须逐项写清 `Scoring.xml` 的评分逻辑——每个评分点的 **ID、分值、评价什么点（业务目标/防退化意图）、具体怎么评（判分路径、运算符、期望值与与/或逻辑）**，禁止只丢 `Scoring.xml` 文件路径或只报总分。
 
 ## 最短命令链
 

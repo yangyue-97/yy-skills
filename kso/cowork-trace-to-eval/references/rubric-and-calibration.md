@@ -64,4 +64,18 @@ python -X utf8 $EK calibrate `
 python -X utf8 $EK verify-bundle "<out_dir>"
 ```
 
-检查全部 6 项：`runner_files/` 无任何 `Scoring*` 泄漏、主样张与 `case_meta.json` / `Scoring.xml` `FileName` 一致、`ExamRequirements.txt` 切分合法且无凭据、`Scoring.xml` 通过 `check-path`、`calibration_report.json` 通过三态红线、`README.md` 存在且完整。
+检查全部 7 项：`runner_files/` 无任何 `Scoring*` 泄漏、主样张与 `case_meta.json` / `Scoring.xml` `FileName` 一致、`ExamRequirements.txt` 切分合法且无凭据、`Scoring.xml` 通过 `check-path`、`calibration_report.json` 通过三态红线、`README.md` 存在且完整、且 `README.md` 已逐项覆盖 `Scoring.xml` 中的全部 `ScoreId` 评分说明。
+
+## 4. 评分标准说明与交付规范（必写明“评价了什么点、怎么评”）
+
+输出复现样张与评分标准时，**复现包内的 `README.md` 与面向用户的最终回复都必须包含清晰的评分细则说明**，让审阅人无需翻读原始 XML 就能一眼看懂每个点怎么判分：
+
+1. **逐项评分细则表（必填）**：按 `Scoring.xml` 的每个 `<MarkRuleGroup>` 列出：
+
+   | 评分点 ID | 分值 | 评价什么点（业务含义） | 具体怎么评（判分路径 / 运算符 / 条件逻辑） | 设计意图（防放水 / 防退化） |
+   |---|:---:|---|---|---|
+   | `P1` | 25 | 示例：目标格报错消除且非空 | `Tables.Item(2)...Text` 同时满足 `notIncludes 语法错误`、`notIncludes 异常` 且 `!= ""`（`and`） | 防止保留原坏域或把单元格清空混分 |
+   | `P2` | 30 | 示例：保留有效公式域 | `...Fields.Count >= 1` 且 `...Fields.Item(1).Code match (?i)sum\s*\(\s*above\s*\)`（`and`） | 防止删掉公式域改写静态数字作弊 |
+
+2. **三态对照得分表（必填）**：将 `baseline / negative（含作弊反例）/ golden` 在各评分点上的实测得分并排展示，证明每个评分点都能真实区分“未修复 / 错误修复 / 作弊修复 / 正确修复”。
+3. **回复口径**：向用户交付复现包时，直接在回复中给出**复现样张结构要点 + 复现 Query + 评分标准逐项说明（评价了什么点、怎么评） + 三态校准得分**，不要只给 `Scoring.xml` 文件链接。

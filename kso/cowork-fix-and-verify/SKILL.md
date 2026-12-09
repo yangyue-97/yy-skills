@@ -19,7 +19,7 @@ description: 承接 cowork-trace-analysis 根因与 cowork-trace-to-eval 独立�
 1. **零硬编码、零私人依赖**：所有本机仓库与 WPS 路径统一通过 `%USERPROFILE%\.config\cowork-skills\env.local.json`（或 `COWORK_SKILLS_CONFIG` / `--config`）解析，首次使用必先跑 `fixkit.py init-env`。
 2. **未复现禁止盲改**：必须先用 `fixkit.py run-case --tag before` 实跑复现包；若 Before 已满分且过程健康（0 报错、无严重信号），立即停止排查，禁止对着空气改代码。
 3. **零侵入正式测评集**：`run-case` 仅在 `.resolve()` 临时隔离目录构造单题题库并自动清理运行目录，绝不改动正式题库；绝不信任 `run.py` 退出码 `0`，必须强校验报告正文无异常标记。
-4. **全副本安全部署 + 防还原**：下发插件含 `__attr.plg` 时必须先解锁；停 WPS 须显式确认 `--stop-wps`；每次部署自动生成 `deploy_manifest.json` 支持一键 `rollback`；部署后与跑测后均须通过 SHA256 核验（防 `.sandbox-skills-ok` 或 `download.7z` 还原）。
+4. **全副本安全部署 + 防还原**：Layer 1 端内技能部署必须**同时覆盖** `wps.runtime_skills_dir` 与下发插件池 `addon_pool_root/<arch>/kcoworkdockskills_*/skills`（有下发插件时 WPS 实际优先加载后者）；下发插件含 `__attr.plg` 时必须先解锁；停 WPS 须显式确认 `--stop-wps`；每次部署自动生成 `deploy_manifest.json` 支持一键 `rollback`；部署后与跑测后均须通过 SHA256 核验（防 `.sandbox-skills-ok` 或 `download.7z` 还原）。
 5. **双轨双维门禁（通过 ≠ 一切正常）**：功能修复要求 `after == 100` 且提分，性能/稳定性修复要求不降分且过程显著改善；终态 `.docx` 必无域报错文本（不以全 trace `DOC_ERROR_TEXT` 误杀）；禁止死锁/超时/连错≥3 与报错/绕路暴涨；关联老题零降分。
 6. **严守仓库纪律**：只交付干净终态代码（无兼容层与过渡痕迹）；本地验证完结项报告前，绝不擅自 `git push`。
 

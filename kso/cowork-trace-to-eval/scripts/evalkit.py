@@ -1,0 +1,816 @@
+#!/usr/bin/env python3
+"""Deterministic CLI for cowork-trace-to-eval:
+extract, check-query, check-path, calibrate, and verify-bundle.
+Never modifies any formal evaluation bank directory.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import math
+import re
+import shutil
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any
+
+DEFAULT_TRACEKIT = Path.home() / ".agents" / "skills" / "cowork-trace-analysis" / "scripts" / "tracekit.py"
+DEFAULT_DATA_JSON = Path(r"E:\repository\kos\wps_kos\exam_questions\data-json")
+DEFAULT_SCORE_ENGINE = Path(r"E:\repository\kos\wps_kos\cowork_tools_separation\cowork_scorer\score_engine")
+
+VALID_OPERATORS = {
+    "",
+    "=",
+    "==",
+    "!=",
+    "includes",
+    "notIncludes",
+    "in",
+    "notIn",
+    "match",
+    "<",
+    "<=",
+    ">",
+    ">=",
+    "equals-0",
+    "equals-1",
+    "equals-2",
+    "equals-3",
+    "equals-4",
+    "equals-5",
+    "round-0",
+    "round-1",
+    "round-2",
+    "round-3",
+}
+
+SECRET_RE = re.compile(r"(eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}|kso_jwt_token=[A-Za-z0-9._-]+)")
+WIN_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"'<>|]+")
+PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
+
+_OP_MARKER = re.compile(r"（(\d+)）|\((\d+)\)")
+_OP_QUOTED = re.compile(r'“[^”]*”|「[^」]*」|『[^』]*』|"[^"\n]*"')
+
+STRUCT_CLUE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("多表格/表格操作", re.compile(r"(Tables\.Item\([2-9]\)|doc\.Tables\.Count|w:tbl|tbl\.Cell)", re.I)),
+    ("合并单元格", re.compile(r"(gridSpan|vMerge|合并单元格|tbl\.Range\.Cells)", re.I)),
+    ("Word复杂域/公式域", re.compile(r"(w:fldChar|w:instrText|wdField|Fields\.Add|qCustom\(['\"]field['\"]\)|SUM\()", re.I)),
+    ("目录/书签/交叉引用", re.compile(r"(TOC|bookmark|未定义书签|未找到目录项|引用源未找到|insertToc)", re.I)),
+    ("页眉页脚/分节", re.compile(r"(Footers|Headers|Sections|PAGE|NUMPAGES|w:sectPr)", re.I)),
+    ("文档保护/批注/修订", re.compile(r"(documentProtection|Comments|Revisions|TrackRevisions)", re.I)),
+    ("图片/文本框/艺术字", re.compile(r"(Drawings|InlineShapes|TextBox|WordArt|w:drawing)", re.I)),
+]
+
+
+class EvalkitError(RuntimeError):
+    """Expected user/validation error without Python traceback."""
+
+
+def load_json(path: Path) -> Any:
+    if not path.is_file():
+        raise EvalkitError(f"JSON 文件不存在: {path}")
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except json.JSONDecodeError as exc:
+        raise EvalkitError(f"JSON 解析失败 ({path}): {exc}") from exc
+
+
+def write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def load_tracekit_module(tracekit_path: Path):
+    if not tracekit_path.is_file():
+        raise EvalkitError(f"找不到上游 tracekit.py: {tracekit_path}")
+    spec = importlib.util.spec_from_file_location("cowork_tracekit", tracekit_path)
+    if spec is None or spec.loader is None:
+        raise EvalkitError(f"无法加载 tracekit.py: {tracekit_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def split_numbered_operations(text: str) -> list[str]:
+    """Aligned 1:1 with cowork_runner/runner/exam_cowork/operation_prompts.py."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    quoted = [(m.start(), m.end()) for m in _OP_QUOTED.finditer(text)]
+    starts: list[int] = []
+    previous: int | None = None
+    for marker in _OP_MARKER.finditer(text):
+        if any(start <= marker.start() < end for start, end in quoted):
+            continue
+        number = int(marker.group(1) or marker.group(2))
+        prefix = text[text.rfind("\n", 0, marker.start()) + 1 : marker.start()]
+        line_start = not prefix.strip()
+        before = text[: marker.start()].rstrip()
+        sentence_boundary = bool(before) and before[-1] in "。；！？;!?"
+        if not starts:
+            if not line_start:
+                continue
+        elif number != (previous or 0) + 1 or not (line_start or sentence_boundary):
+            continue
+        starts.append(marker.start())
+        previous = number
+    return [
+        re.sub(r"[ \t]*\n[ \t]*", " ", text[start:end]).strip()
+        for start, end in zip(starts, starts[1:] + [len(text)])
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Subcommand 1: extract
+# ---------------------------------------------------------------------------
+def cmd_extract(args: argparse.Namespace) -> int:
+    trace_dir = Path(args.trace_dir).resolve()
+    if not trace_dir.is_dir():
+        raise EvalkitError(f"trace 目录不存在: {trace_dir}")
+    tk = load_tracekit_module(Path(args.tracekit))
+
+    tids: list[str] = []
+    if args.tid:
+        tids = [args.tid.strip()]
+    elif args.sid:
+        smap = tk.resolve_sids_map(trace_dir)
+        tids = smap.get(str(args.sid).strip(), [])
+    else:
+        raise EvalkitError("必须指定 --sid 或 --tid")
+
+    if not tids:
+        spec = {
+            "session_id": args.sid,
+            "business_traces": [],
+            "dropped_empty_traces": [],
+            "reproducibility_tier": "Tier C",
+            "tier_reason": "未找到对应的 trace 文件，按 L4 不可离线复现拦截",
+            "original_user_inputs": [],
+            "signals": [],
+            "structure_clues": [],
+        }
+        if args.out:
+            write_json(Path(args.out), spec)
+        print(json.dumps(spec, ensure_ascii=False, indent=2))
+        return 1
+
+    res = tk.analyze_session(trace_dir, tids)
+    if res.get("no_trace"):
+        spec = {
+            "session_id": args.sid,
+            "business_traces": [],
+            "dropped_empty_traces": res.get("dropped_empty_traces", []),
+            "reproducibility_tier": "Tier C",
+            "tier_reason": "仅有无业务 chat/tool span 的伴生空 trace，按 L4 拦截",
+            "original_user_inputs": [],
+            "signals": res.get("signals", []),
+            "structure_clues": [],
+        }
+        if args.out:
+            write_json(Path(args.out), spec)
+        print(json.dumps(spec, ensure_ascii=False, indent=2))
+        return 1
+
+    # Scan valid tool spans for structural clues
+    clue_hits: dict[str, int] = {}
+    for tid in res.get("business_traces", []):
+        p = trace_dir / f"{tid}.txt"
+        if not p.is_file():
+            continue
+        spans = tk.load_json(p)
+        info = tk.analyze_trace_spans(tid, spans)
+        for sp in info["valid_tools"]:
+            td = tk.tag_map(sp)
+            blob = str(td.get("gen_ai.tool.input") or "") + "\n" + str(td.get("gen_ai.tool.output") or "")
+            for label, pat in STRUCT_CLUE_PATTERNS:
+                if pat.search(blob):
+                    clue_hits[label] = clue_hits.get(label, 0) + 1
+
+    channels = res.get("channel_counts", {})
+    has_doc_channel = any(
+        k in channels
+        for k in ("wps_doc_js", "jsrunner", "wps_read", "wps_text", "wps_format", "wps_object", "wps_typeset")
+    )
+    has_concrete_err = bool(res.get("error_spans") or res.get("doc_error_texts"))
+
+    if has_doc_channel and (has_concrete_err or clue_hits):
+        tier = "Tier A"
+        tier_reason = "存在明确文档操作通道、报错/文档错误文本与结构线索，适合构造脱敏复现包（造样张前需坐实精确触发边界）"
+    elif has_doc_channel:
+        tier = "Tier B"
+        tier_reason = "存在文档操作但报错线索较弱，需人工补充最小骨架与核验边界"
+    else:
+        tier = "Tier C"
+        tier_reason = "未命中文档操作通道（纯聊天/外部网络问题），不建议做文档离线复现题"
+
+    spec = {
+        "session_id": args.sid,
+        "business_traces": res.get("business_traces", []),
+        "dropped_empty_traces": res.get("dropped_empty_traces", []),
+        "reproducibility_tier": tier,
+        "tier_reason": tier_reason,
+        "original_user_inputs": res.get("user_inputs", []),
+        "metrics": {
+            "chat_turns": res.get("chat_turns", 0),
+            "tool_calls": res.get("tool_calls", 0),
+            "error_count": len(res.get("error_spans", [])),
+            "doc_error_text_count": len(res.get("doc_error_texts", [])),
+            "active_turn_wall_ms": res.get("timing", {}).get("active_turn_wall_ms"),
+        },
+        "channel_counts": channels,
+        "signals": res.get("signals", []),
+        "structure_clues": [f"{k} (命中 {v} 个 span)" for k, v in sorted(clue_hits.items(), key=lambda x: -x[1])],
+        "error_spans_sample": res.get("error_spans", [])[:12],
+        "doc_error_texts": res.get("doc_error_texts", [])[:12],
+    }
+
+    if args.out:
+        write_json(Path(args.out), spec)
+        print(f"Extracted spec -> {args.out} | tier={tier} | turns={len(spec['original_user_inputs'])} | clues={len(clue_hits)}")
+    else:
+        print(json.dumps(spec, ensure_ascii=False, indent=2))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Subcommand 2: check-query
+# ---------------------------------------------------------------------------
+def evaluate_query_file(req_path: Path, expected_turns: int | None = None, forbid_terms: list[str] | None = None) -> tuple[list[str], list[str], list[str]]:
+    errors: list[str] = []
+    warnings: list[str] = []
+    if not req_path.is_file():
+        return [f"ExamRequirements.txt 不存在: {req_path}"], warnings, []
+
+    raw_bytes = req_path.read_bytes()
+    if raw_bytes.startswith(b"\xef\xbb\xbf"):
+        errors.append("ExamRequirements.txt 包含 UTF-8 BOM，必须为无 BOM 的 UTF-8")
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return [f"ExamRequirements.txt 非合法 UTF-8: {exc}"], warnings, []
+
+    if not text.strip():
+        return ["ExamRequirements.txt 为空"], warnings, []
+
+    ops = split_numbered_operations(text)
+    if not ops:
+        errors.append("未切分出任何顶层编号轮次（请以行首 `（1）...` 开始编写指令）")
+    if expected_turns is not None and len(ops) != expected_turns:
+        errors.append(f"切分轮数不符：期望 {expected_turns} 轮，实际 {len(ops)} 轮")
+
+    if SECRET_RE.search(text):
+        errors.append("ExamRequirements.txt 疑似包含未脱敏 JWT/凭据")
+    if WIN_PATH_RE.search(text):
+        errors.append("ExamRequirements.txt 包含本机绝对路径（可能泄漏真实用户信息）")
+    if PHONE_RE.search(text):
+        warnings.append("ExamRequirements.txt 包含 11 位手机号形态数字，请确认已脱敏")
+
+    for term in forbid_terms or []:
+        t = term.strip()
+        if t and t in text:
+            errors.append(f"ExamRequirements.txt 命中禁止保留的原始敏感词: {t!r}")
+
+    return errors, warnings, ops
+
+
+def cmd_check_query(args: argparse.Namespace) -> int:
+    forbid = [x for x in (args.forbid_terms or "").split(",") if x.strip()]
+    errors, warnings, ops = evaluate_query_file(Path(args.query_file), args.expected_turns, forbid)
+    print(f"Query check: turns={len(ops)} | warnings={len(warnings)} | errors={len(errors)}")
+    for idx, op in enumerate(ops, 1):
+        print(f"  Turn {idx}: {op[:100]}{'...' if len(op) > 100 else ''}")
+    for w in warnings:
+        print(f"WARN: {w}")
+    for e in errors:
+        print(f"ERROR: {e}")
+    return 1 if errors else 0
+
+
+# ---------------------------------------------------------------------------
+# Subcommand 3: check-path
+# ---------------------------------------------------------------------------
+class DataJsonGraph:
+    """Lightweight OpenXML class-property validator backed by data-json/wps."""
+
+    BUILTIN_FIELDS_MEMBERS = {"Code", "Text", "Result", "Type", "Format", "Count", "Item"}
+    BUILTIN_UNIT_MEMBERS = {"Point", "Centimeter", "Millimeter", "Inch", "Val", "Value", "Twip"}
+
+    def __init__(self, data_json_root: Path):
+        self.root = data_json_root
+        self.wps_dir = data_json_root / "wps"
+        self.classes: dict[str, dict[str, Any]] = {}
+        if self.wps_dir.is_dir():
+            for fp in self.wps_dir.glob("*.json"):
+                try:
+                    obj = json.loads(fp.read_text(encoding="utf-8"))
+                    cname = obj.get("className") or fp.stem
+                    self.classes[cname] = obj
+                except Exception:
+                    continue
+
+    @property
+    def loaded(self) -> bool:
+        return "DocumentFormat.OpenXml.Wordprocessing.Document" in self.classes
+
+    @staticmethod
+    def _tokenize_path(para: str) -> list[str]:
+        tokens: list[str] = []
+        buf: list[str] = []
+        depth = 0
+        in_quote: str | None = None
+        escape = False
+        for ch in para.strip():
+            if escape:
+                buf.append(ch)
+                escape = False
+                continue
+            if ch == "\\" and in_quote:
+                buf.append(ch)
+                escape = True
+                continue
+            if in_quote:
+                buf.append(ch)
+                if ch == in_quote:
+                    in_quote = None
+                continue
+            if ch in ('"', "'"):
+                in_quote = ch
+                buf.append(ch)
+                continue
+            if ch == "(":
+                depth += 1
+                buf.append(ch)
+                continue
+            if ch == ")":
+                depth = max(0, depth - 1)
+                buf.append(ch)
+                continue
+            if ch == "." and depth == 0:
+                if buf:
+                    tokens.append("".join(buf).strip())
+                    buf = []
+                continue
+            buf.append(ch)
+        if buf:
+            tokens.append("".join(buf).strip())
+        return tokens
+
+    def _expand_targets(self, cls_expr: str | None) -> tuple[list[str], bool]:
+        if not cls_expr:
+            return [], False
+        is_list = cls_expr.startswith("[") and cls_expr.endswith("]")
+        cleaned = cls_expr.strip("[]")
+        targets = [part.strip().strip("[]") for part in cleaned.split("|") if part.strip()]
+        return targets, is_list
+
+    def validate_para(self, para: str) -> str | None:
+        if not para.strip():
+            return "Para 路径为空"
+        if not self.loaded:
+            return None
+        tokens = self._tokenize_path(para)
+        if not tokens:
+            return f"无法解析 Para 路径: {para}"
+
+        cur_classes = ["DocumentFormat.OpenXml.Wordprocessing.Document"]
+        cur_is_list = False
+        in_dynamic_field = False
+
+        for idx, tok in enumerate(tokens):
+            m_call = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\((.*)\)$", tok)
+            name = m_call.group(1) if m_call else tok
+            is_call = m_call is not None
+
+            if cur_is_list:
+                if name == "Count" and not is_call:
+                    return None if idx == len(tokens) - 1 else f"Count 后不可继续导航: {para}"
+                if name == "Item" and is_call:
+                    cur_is_list = False
+                    continue
+
+            if in_dynamic_field:
+                if name in self.BUILTIN_FIELDS_MEMBERS:
+                    if name == "Item" and is_call:
+                        continue
+                    if idx == len(tokens) - 1:
+                        return None
+                    continue
+                return f"Field 上不支持属性 '{name}' (路径: {para})"
+
+            if any(c.endswith("UnitData") for c in cur_classes):
+                if name in self.BUILTIN_UNIT_MEMBERS:
+                    if idx == len(tokens) - 1:
+                        return None
+                    continue
+
+            next_classes: list[str] = []
+            next_is_list = False
+            matched = False
+            leaf_hit = False
+            field_hit = False
+
+            for cname in cur_classes:
+                meta = self.classes.get(cname)
+                if not meta:
+                    continue
+                data_map = meta.get("data") or {}
+                func_map = meta.get("supportedFunction") or {}
+                if is_call and name in func_map:
+                    matched = True
+                    t_list, t_is_list = self._expand_targets(func_map[name].get("className"))
+                    if t_list:
+                        next_classes.extend(t_list)
+                        next_is_list = next_is_list or t_is_list
+                    else:
+                        leaf_hit = True
+                elif not is_call and name in data_map:
+                    matched = True
+                    if name == "Fields":
+                        field_hit = True
+                    t_list, t_is_list = self._expand_targets(data_map[name].get("className"))
+                    if t_list:
+                        next_classes.extend(t_list)
+                        next_is_list = next_is_list or t_is_list
+                    else:
+                        leaf_hit = True
+
+            if not matched:
+                short_cls = [c.split(".")[-1] for c in cur_classes]
+                return f"非法路径跳点 '{tok}'：类 {short_cls} 在 data-json 中无此成员 (完整路径: {para})"
+
+            if field_hit:
+                in_dynamic_field = True
+                cur_classes = []
+                cur_is_list = False
+                continue
+
+            if next_classes:
+                cur_classes = list(dict.fromkeys(next_classes))
+                cur_is_list = next_is_list
+            elif leaf_hit:
+                # Primitive/leaf property: allow terminal or unit sub-properties
+                if idx == len(tokens) - 1:
+                    return None
+                if tokens[idx + 1] in self.BUILTIN_UNIT_MEMBERS:
+                    cur_classes = ["DocumentFormat.OpenXml.Base.UnitData"]
+                    cur_is_list = False
+                    continue
+                # Some data-json entries omit target class for sub-collections (e.g., Text/Code); allow terminal only
+                return f"叶子属性 '{tok}' 后不可继续导航 '{tokens[idx + 1]}' (完整路径: {para})"
+
+        return None
+
+
+def evaluate_scoring_xml(
+    xml_path: Path,
+    expected_file: str | None = None,
+    data_json_dir: Path = DEFAULT_DATA_JSON,
+) -> tuple[list[str], list[str], dict[str, Any]]:
+    errors: list[str] = []
+    warnings: list[str] = []
+    summary: dict[str, Any] = {"file_names": [], "point_count": 0, "full_score_sum": 0.0, "local_engine": None}
+
+    if not xml_path.is_file():
+        return [f"Scoring.xml 不存在: {xml_path}"], warnings, summary
+
+    try:
+        tree = ET.parse(xml_path)
+        root = tree.getroot()
+    except ET.ParseError as exc:
+        return [f"Scoring.xml XML 语法错误: {exc}"], warnings, summary
+
+    local_engine = root.get("LocalEngine")
+    summary["local_engine"] = local_engine
+    groups = root.findall(".//ScorePointGroup")
+    if not groups:
+        errors.append("Scoring.xml 缺少 <ScorePointGroup>")
+        return errors, warnings, summary
+
+    file_names = [g.get("FileName") or "" for g in groups]
+    summary["file_names"] = file_names
+    if any(not fn for fn in file_names):
+        errors.append("存在空的 <ScorePointGroup FileName>")
+    if expected_file and expected_file not in file_names:
+        errors.append(f"<ScorePointGroup FileName>={file_names} 不包含期望样张 {expected_file!r}")
+
+    graph = DataJsonGraph(data_json_dir)
+    if not graph.loaded:
+        warnings.append(f"未找到 data-json ({data_json_dir})，跳过 OpenXML 类图跳点校验")
+
+    mrg_list = root.findall(".//MarkRuleGroup")
+    summary["point_count"] = len(mrg_list)
+    if not mrg_list and not local_engine:
+        errors.append("Scoring.xml 不包含任何 <MarkRuleGroup>")
+
+    total_score = 0.0
+    seen_ids: set[str] = set()
+    for idx, mrg in enumerate(mrg_list, 1):
+        sid = (mrg.get("ScoreId") or "").strip()
+        if sid:
+            if sid in seen_ids:
+                errors.append(f"重复的 ScoreId: {sid}")
+            seen_ids.add(sid)
+        try:
+            fs = float(mrg.get("FullScore") or "nan")
+            if not math.isfinite(fs) or fs <= 0:
+                raise ValueError()
+            total_score += fs
+        except ValueError:
+            errors.append(f"第 {idx} 个 MarkRuleGroup 的 FullScore 无效: {mrg.get('FullScore')!r}")
+
+        for fp in mrg.findall(".//FindParams"):
+            op = (fp.get("Operator") or "").strip()
+            if op not in VALID_OPERATORS:
+                errors.append(f"不支持的 Operator={op!r} (ScoreId={sid or idx})")
+            para = (fp.get("Para") or "").strip()
+            if not local_engine and fp.get("PropKey") in (None, "", "CheckPathValue"):
+                perr = graph.validate_para(para)
+                if perr:
+                    errors.append(f"[ScoreId={sid or idx}] {perr}")
+
+    summary["full_score_sum"] = round(total_score, 6)
+    if mrg_list and not math.isclose(total_score, 100.0, abs_tol=1e-4):
+        errors.append(f"FullScore 总和必须为 100，当前为 {total_score:g}")
+
+    return errors, warnings, summary
+
+
+def cmd_check_path(args: argparse.Namespace) -> int:
+    errors, warnings, summary = evaluate_scoring_xml(
+        Path(args.xml_file),
+        expected_file=args.expected_file,
+        data_json_dir=Path(args.data_json),
+    )
+    print(
+        f"Scoring.xml check: files={summary['file_names']} | points={summary['point_count']} | "
+        f"full_score={summary['full_score_sum']} | warnings={len(warnings)} | errors={len(errors)}"
+    )
+    for w in warnings:
+        print(f"WARN: {w}")
+    for e in errors:
+        print(f"ERROR: {e}")
+    return 1 if errors else 0
+
+
+# ---------------------------------------------------------------------------
+# Subcommand 4: calibrate
+# ---------------------------------------------------------------------------
+def cmd_calibrate(args: argparse.Namespace) -> int:
+    xml_path = Path(args.xml).resolve()
+    score_engine_root = Path(args.score_engine).resolve()
+    if not score_engine_root.is_dir():
+        raise EvalkitError(f"找不到 word_score 引擎目录: {score_engine_root}")
+
+    path_errs, _, summary = evaluate_scoring_xml(xml_path, data_json_dir=Path(args.data_json))
+    if path_errs:
+        raise EvalkitError("Scoring.xml 未通过静态检查，终止校准:\n  - " + "\n  - ".join(path_errs))
+
+    target_filename = summary["file_names"][0]
+    if str(score_engine_root) not in sys.path:
+        sys.path.insert(0, str(score_engine_root))
+    from word_score.engine import score_docx
+
+    states: list[tuple[str, Path]] = [
+        ("baseline", Path(args.baseline).resolve()),
+        ("negative", Path(args.negative).resolve()),
+    ]
+    for item in args.extra_negative or []:
+        if ":" not in item:
+            raise EvalkitError(f"--extra-negative 格式必须为 name:path，收到: {item}")
+        k, v = item.split(":", 1)
+        states.append((f"negative_{k.strip()}", Path(v.strip()).resolve()))
+    states.append(("golden", Path(args.golden).resolve()))
+
+    for label, p in states:
+        if not p.is_file():
+            raise EvalkitError(f"{label} 文档不存在: {p}")
+
+    report: dict[str, Any] = {
+        "xml": str(xml_path),
+        "expected_file": target_filename,
+        "states": {},
+        "gate_errors": [],
+        "passed": False,
+    }
+
+    with tempfile.TemporaryDirectory(prefix="evalkit_cal_") as td:
+        for label, doc_path in states:
+            stage_dir = Path(td) / label
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            staged = stage_dir / target_filename
+            shutil.copy2(doc_path, staged)
+            res = score_docx(staged, xml_path, backend="python")
+            entry = {
+                "file": str(doc_path),
+                "total_score": round(float(res.total_score), 6),
+                "full_score": round(float(res.full_score), 6),
+                "error_msg": res.error_msg,
+                "points": [
+                    {
+                        "score_id": p.score_id,
+                        "desc": p.desc,
+                        "actual_score": round(float(p.actual_score), 6),
+                        "full_score": round(float(p.full_score), 6),
+                        "passed": bool(p.passed),
+                        "rules": [
+                            {"success": bool(r.success), "actual": str(r.actual), "error": r.error}
+                            for r in p.rules
+                        ],
+                    }
+                    for p in res.detail
+                ],
+            }
+            report["states"][label] = entry
+            print(f"[{label}] {entry['total_score']} / {entry['full_score']} (err={entry['error_msg']})")
+            for pt in entry["points"]:
+                print(f"  - {pt['score_id']}: {pt['actual_score']}/{pt['full_score']} passed={pt['passed']}")
+
+    gate_errors: list[str] = []
+    golden = report["states"]["golden"]
+    baseline = report["states"]["baseline"]
+
+    if golden["error_msg"]:
+        gate_errors.append(f"golden 引擎报错: {golden['error_msg']}")
+    if not math.isclose(golden["total_score"], 100.0, abs_tol=1e-4):
+        gate_errors.append(f"golden 未拿满分: {golden['total_score']} / {golden['full_score']}")
+    failed_golden_pts = [p["score_id"] for p in golden["points"] if not p["passed"]]
+    if failed_golden_pts:
+        gate_errors.append(f"golden 存在未通过评分点: {failed_golden_pts}")
+
+    if baseline["total_score"] >= golden["total_score"] or baseline["total_score"] > args.max_baseline_score:
+        gate_errors.append(
+            f"baseline 得分过高 ({baseline['total_score']} > 上限 {args.max_baseline_score})，疑似放水/无效题"
+        )
+
+    for label, entry in report["states"].items():
+        if label.startswith("negative"):
+            if entry["total_score"] >= 100.0 or entry["total_score"] > args.max_negative_score:
+                gate_errors.append(
+                    f"{label} 未显著扣分 ({entry['total_score']} > 上限 {args.max_negative_score})，规则存在放水风险"
+                )
+
+    report["gate_errors"] = gate_errors
+    report["passed"] = len(gate_errors) == 0
+
+    if args.out:
+        write_json(Path(args.out), report)
+        print(f"Calibration report -> {args.out}")
+
+    if gate_errors:
+        for err in gate_errors:
+            print(f"ERROR: {err}")
+        return 1
+    print("CALIBRATION PASSED: golden=100, baseline & negative(s) cleanly separated.")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Subcommand 5: verify-bundle
+# ---------------------------------------------------------------------------
+def cmd_verify_bundle(args: argparse.Namespace) -> int:
+    bundle = Path(args.bundle_dir).resolve()
+    if not bundle.is_dir():
+        raise EvalkitError(f"复现包目录不存在: {bundle}")
+
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    runner_dir = bundle / "runner_files"
+    scorer_dir = bundle / "scorer_files"
+    cal_dir = bundle / "calibration"
+    meta_path = bundle / "case_meta.json"
+    readme_path = bundle / "README.md"
+
+    for label, d in (("runner_files", runner_dir), ("scorer_files", scorer_dir), ("calibration", cal_dir)):
+        if not d.is_dir():
+            errors.append(f"缺少必要子目录: {label}/")
+
+    meta: dict[str, Any] = {}
+    if meta_path.is_file():
+        meta = load_json(meta_path)
+        for req_k in ("source_session_id", "scenario", "file_to_open", "expected_files"):
+            if not meta.get(req_k):
+                errors.append(f"case_meta.json 缺少必填字段: {req_k}")
+    else:
+        errors.append("缺少 case_meta.json")
+
+    file_to_open = str(meta.get("file_to_open") or "")
+
+    # 1. Isolation check on runner_files/
+    if runner_dir.is_dir():
+        for p in runner_dir.rglob("*"):
+            if p.is_file() and p.name.lower().startswith("scoring"):
+                errors.append(f"runner_files/ 禁止包含评分文件: {p.name}")
+        if file_to_open and not (runner_dir / file_to_open).is_file():
+            errors.append(f"runner_files/ 缺少主样张: {file_to_open}")
+
+    # 2. Query check
+    q_errs, q_warns, _ = evaluate_query_file(runner_dir / "ExamRequirements.txt")
+    errors.extend(q_errs)
+    warnings.extend(q_warns)
+
+    # 3. Scoring.xml check
+    x_errs, x_warns, _ = evaluate_scoring_xml(
+        scorer_dir / "Scoring.xml",
+        expected_file=file_to_open or None,
+        data_json_dir=Path(args.data_json),
+    )
+    errors.extend(x_errs)
+    warnings.extend(x_warns)
+
+    # 4. Calibration report check
+    cal_report_path = cal_dir / "calibration_report.json"
+    if not cal_report_path.is_file():
+        errors.append("缺少 calibration/calibration_report.json（尚未完成三态校准）")
+    else:
+        cr = load_json(cal_report_path)
+        states = cr.get("states") or {}
+        for req_s in ("baseline", "negative", "golden"):
+            if req_s not in states:
+                errors.append(f"calibration_report.json 缺少 '{req_s}' 状态")
+        if "golden" in states and not math.isclose(float(states["golden"].get("total_score", 0)), 100.0, abs_tol=1e-4):
+            errors.append(f"calibration_report.json 中 golden 得分非 100: {states['golden'].get('total_score')}")
+        if "negative" in states and float(states["negative"].get("total_score", 100)) >= 100.0:
+            errors.append("calibration_report.json 中 negative 未扣分")
+        if cr.get("passed") is False:
+            errors.append(f"calibration_report.json 标记未通过: {cr.get('gate_errors')}")
+
+    # 5. README check
+    if not readme_path.is_file() or not readme_path.read_text(encoding="utf-8").strip():
+        errors.append("缺少人工审阅卡 README.md")
+    else:
+        rtxt = readme_path.read_text(encoding="utf-8")
+        if SECRET_RE.search(rtxt):
+            errors.append("README.md 疑似包含未脱敏凭据/JWT")
+
+    print(f"Bundle verify ({bundle.name}): warnings={len(warnings)} | errors={len(errors)}")
+    for w in warnings:
+        print(f"WARN: {w}")
+    for e in errors:
+        print(f"ERROR: {e}")
+    return 1 if errors else 0
+
+
+# ---------------------------------------------------------------------------
+# CLI entrypoint
+# ---------------------------------------------------------------------------
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="cowork-trace-to-eval deterministic CLI")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_ex = sub.add_parser("extract", help="Extract session/trace spec and structure clues")
+    p_ex.add_argument("trace_dir")
+    p_ex.add_argument("--sid")
+    p_ex.add_argument("--tid")
+    p_ex.add_argument("--out")
+    p_ex.add_argument("--tracekit", default=str(DEFAULT_TRACEKIT))
+
+    p_cq = sub.add_parser("check-query", help="Validate ExamRequirements.txt turns and desensitization")
+    p_cq.add_argument("query_file")
+    p_cq.add_argument("--expected-turns", type=int, default=None)
+    p_cq.add_argument("--forbid-terms", help="Comma-separated sensitive terms forbidden in query")
+
+    p_cp = sub.add_parser("check-path", help="Validate Scoring.xml syntax, FullScore=100, and data-json paths")
+    p_cp.add_argument("xml_file")
+    p_cp.add_argument("--expected-file")
+    p_cp.add_argument("--data-json", default=str(DEFAULT_DATA_JSON))
+
+    p_cal = sub.add_parser("calibrate", help="Run three-state calibration via local word_score engine")
+    p_cal.add_argument("--xml", required=True)
+    p_cal.add_argument("--baseline", required=True)
+    p_cal.add_argument("--negative", required=True)
+    p_cal.add_argument("--extra-negative", action="append", help="Additional negative as name:path")
+    p_cal.add_argument("--golden", required=True)
+    p_cal.add_argument("--out")
+    p_cal.add_argument("--max-baseline-score", type=float, default=50.0)
+    p_cal.add_argument("--max-negative-score", type=float, default=85.0)
+    p_cal.add_argument("--score-engine", default=str(DEFAULT_SCORE_ENGINE))
+    p_cal.add_argument("--data-json", default=str(DEFAULT_DATA_JSON))
+
+    p_vb = sub.add_parser("verify-bundle", help="Audit standalone reproduction bundle completeness")
+    p_vb.add_argument("bundle_dir")
+    p_vb.add_argument("--data-json", default=str(DEFAULT_DATA_JSON))
+
+    return p
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    dispatch = {
+        "extract": cmd_extract,
+        "check-query": cmd_check_query,
+        "check-path": cmd_check_path,
+        "calibrate": cmd_calibrate,
+        "verify-bundle": cmd_verify_bundle,
+    }
+    try:
+        return dispatch[args.cmd](args)
+    except EvalkitError as exc:
+        print(f"ERROR: {exc}")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,66 @@
+# Phase 3–4：评分标准编写与三态双向校准
+
+## 1. OpenXML `PathValue` 评分标准（`scorer_files/Scoring.xml`）
+
+### 1.1 路径必须以 `data-json` 为准（严禁编造）
+官方导航图位于 `E:\repository\kos\wps_kos\exam_questions\data-json\`：
+- `wps/DocumentFormat.OpenXml.Wordprocessing.<Class>.json` 中有效键为 **`data`**（属性表）与 **`supportedFunction`**（方法表，如 `FindParagraph`、`FindText`、`AllCells`）。
+- 常用已验证路径模式：
+  - 表格维度：`Tables.Count`、`Tables.Item(2).Rows.Count`、`Tables.Item(2).Rows.Item(703).Cells.Item(9).Text`
+  - 域检查：`Tables.Item(2).Rows.Item(703).Cells.Item(9).Fields.Count`、`...Fields.Item(1).Code`
+  - 段落与文字：`FindParagraph("关键词").ParagraphProperties.Justification`、`FindParagraph("关键词").FindText("(?s).+").RunProperties.RunFonts.EastAsia`、`...FontSize.Point`、`...Bold`
+  - 页眉页脚：`Sections.Item(1).Footers.Item(1).Paragraphs.Item(1)...`、`...Fields.Item(1).Code`
+
+### 1.2 `word_score` 支持的 `Operator` 精确表（来自 `operators.py`）
+**严禁臆造运算符名**（如 `!contain`、`regex` 均无效！）：
+
+| 运算符 | 语义 | 示例 |
+|---|---|---|
+| `=` / `==` / `""` | 相等（支持数值容差 1e-6、布尔 `true`/`false`） | `Tables.Count = 2` |
+| `!=` | 不相等（可判非空 `Value=""`） | `...Text != ""` |
+| `includes` | 字符串包含 / 集合包含元素 | `...Text includes 1,850.00` |
+| `notIncludes` | 字符串不包含 / 集合不含元素 | `...Text notIncludes 语法错误` |
+| `match` | Python `re.search` 正则匹配 | `...Code match (?i)^\s*=\s*sum\s*\(\s*above\s*\)` |
+| `in` / `notIn` | 实测值是期望串的子串 / 非子串 | — |
+| `<` / `<=` / `>` / `>=` | 数值或字符串比较 | `...Fields.Count >= 1` |
+| `equals-0..5` / `round-0..3` | 数值精度容差比较 | `equals-1`（±0.1） |
+
+### 1.3 规则防放水设计要点
+- **百分制**：所有 `<MarkRuleGroup FullScore="...">` 之和必须严格等于 **`100`**。
+- **既查正向目标，也查防退化**：
+  - 正向目标：报错消除且非空、有效公式域/格式到位、计算结果精确；
+  - 退化防护：原有表格数/行数/首尾数据未损毁；
+  - **经典放水陷阱（真实踩过）**：仅检查“域代码匹配 `sum(...)`”会让未作答的原始坏域直接拿满分！必须在同一 `LogicOper="and"` 组内叠加“单元格 `notIncludes 语法错误`”，并且仅放行内核实际可求值的解法（如行号 >600 时只认 `SUM(ABOVE)`）。
+- **复杂场景降级**：仅当 `PathValue` 确实无法表达（如大段文本润色/图片结构基线对照）时，才采用 `LocalEngine="case-checks"` / `rewrite-v2` + `Scoring.json`，并在 `README.md` 说明原因。
+
+### 1.4 路径与语法静态门禁
+```powershell
+python -X utf8 $EK check-path "<out_dir>/scorer_files/Scoring.xml" --expected-file "<样张名>.docx"
+```
+
+## 2. 三态双向校准硬门禁（Phase 4）
+
+运行 `evalkit.py calibrate`（只读加载 `cowork_scorer/score_engine/word_score`，自动将各对照文档按 `<ScorePointGroup FileName>` 暂存到临时目录后再调用 `score_docx(..., backend="python")`）：
+
+```powershell
+python -X utf8 $EK calibrate `
+  --xml "<out_dir>/scorer_files/Scoring.xml" `
+  --baseline "<out_dir>/runner_files/<样张名>.docx" `
+  --negative "<out_dir>/calibration/negative.docx" `
+  --extra-negative "static:<out_dir>/calibration/negative_static.docx" `
+  --golden "<out_dir>/calibration/golden.docx" `
+  --out "<out_dir>/calibration/calibration_report.json"
+```
+
+**必须同时满足以下 3 条红线（否则退出码 1，禁止交付）**：
+1. **`golden` 满分且零错误**：`golden.total_score == 100` 且所有评分点 `passed=True`、`error_msg is None`；
+2. **`negative`（含所有 `--extra-negative`）必须扣分**：`negative.total_score < 100`（默认要求 `<= 85` 或在故障核心点上明确 `passed=False`）；
+3. **`baseline` 必须低分**：`baseline.total_score < golden.total_score`（默认要求 `<= 50`，防止“未作答也能拿高分”）。
+
+## 3. 交付前整包审计
+
+```powershell
+python -X utf8 $EK verify-bundle "<out_dir>"
+```
+
+检查全部 6 项：`runner_files/` 无任何 `Scoring*` 泄漏、主样张与 `case_meta.json` / `Scoring.xml` `FileName` 一致、`ExamRequirements.txt` 切分合法且无凭据、`Scoring.xml` 通过 `check-path`、`calibration_report.json` 通过三态红线、`README.md` 存在且完整。

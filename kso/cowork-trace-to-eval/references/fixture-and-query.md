@@ -20,9 +20,12 @@
 │   ├── negative.docx              # 复刻原 trace 终态的故障反例
 │   ├── golden.docx                # 满足全部要求的黄金标答
 │   └── calibration_report.json    # word_score 实测得分明细
-├── case_meta.json                 # 元信息（scenario / tags / file_to_open / expected_files / source_session_id）
+├── case_meta.json                 # 必填：source_session_id / kind / app_type / scenario / file_to_open / expected_files；有附件时必填 input_attachments
 └── README.md                      # 一页人工审阅卡
 ```
+
+- **附件契约**：`runner_files/` 下包含除主样张外的附加输入材料时，必须在 `case_meta.json` 声明 `input_attachments: [{"file": "<文件名>", "before_turn": 1, "status": "ready"}]`。
+- **`Selections.json` 契约**：存在时必须是长度等于指令轮数的 JSON 数组，每项为 `null` 或 `{"kind": "all" | "paragraphs" | "cell", ...}`。
 
 ## 2. 脱敏样张构造（Phase 1）
 

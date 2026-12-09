@@ -24,8 +24,9 @@ description: 从 WPS 端内灵犀（Cowork / lingxiclaw）线上会话 trace 复
 
 ## 最短命令链
 
+（将 `$EK` 指向本技能目录下的 `scripts/evalkit.py`；首次使用前可用 `cowork-fix-and-verify` 的 `fixkit.py init-env` 生成共享配置 `%USERPROFILE%\.config\cowork-skills\env.local.json`，或直接传 `--data-json` / `--score-engine`。）
+
 ```powershell
-$EK = "$env:USERPROFILE\.agents\skills\cowork-trace-to-eval\scripts\evalkit.py"
 python -X utf8 $EK extract       "<trace_dir>" --sid <session_id> --out "<out_dir>/calibration/_spec.json"
 python -X utf8 $EK check-query   "<out_dir>/runner_files/ExamRequirements.txt" --expected-turns 1
 python -X utf8 $EK check-path    "<out_dir>/scorer_files/Scoring.xml" --expected-file "<样张名>.docx"

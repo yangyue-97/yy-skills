@@ -11,6 +11,7 @@ import hashlib
 import importlib.util
 import json
 import math
+import os
 import re
 import shutil
 import sys
@@ -19,9 +20,16 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
-DEFAULT_TRACEKIT = Path.home() / ".agents" / "skills" / "cowork-trace-analysis" / "scripts" / "tracekit.py"
-DEFAULT_DATA_JSON = Path(r"E:\repository\kos\wps_kos\exam_questions\data-json")
-DEFAULT_SCORE_ENGINE = Path(r"E:\repository\kos\wps_kos\cowork_tools_separation\cowork_scorer\score_engine")
+DEFAULT_SHARED_CONFIG = Path.home() / ".config" / "cowork-skills" / "env.local.json"
+SKILL_ROOT_CANDIDATES = (
+    Path.home() / ".agents" / "skills",
+    Path.home() / ".cursor" / "skills",
+    Path.home() / ".codex" / "skills",
+    Path.home() / ".claude" / "skills",
+    Path.home() / ".dsh" / "skills",
+)
+VALID_APP_TYPES = {"WPS", "ET", "WPP", "PDF"}
+VALID_SELECTION_KINDS = {"all", "paragraphs", "cell"}
 
 VALID_OPERATORS = {
     "",
@@ -102,9 +110,133 @@ def write_json(path: Path, data: Any) -> None:
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def load_tracekit_module(tracekit_path: Path):
-    if not tracekit_path.is_file():
-        raise EvalkitError(f"找不到上游 tracekit.py: {tracekit_path}")
+def expand_path_str(raw: str | None) -> Path | None:
+    if not raw or not str(raw).strip():
+        return None
+    s = os.path.expandvars(os.path.expanduser(str(raw).strip()))
+    if "%" in s:
+        return None
+    return Path(s)
+
+
+def _safe_is_file(path: Path | None) -> bool:
+    if path is None:
+        return False
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _safe_is_dir(path: Path | None) -> bool:
+    if path is None:
+        return False
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _detect_cwd_kos_root() -> Path | None:
+    """Fallback: detect wps_kos root from current working directory (sandbox-friendly)."""
+    cwd = Path.cwd().resolve()
+    for base in (cwd, *cwd.parents[:3]):
+        for cand in (base, base / "wps_kos"):
+            if _safe_is_file(cand / "exam_questions" / "data-json" / "roots.json"):
+                return cand
+    return None
+
+
+def load_shared_env_config(cli_config: str | None = None) -> dict[str, Any]:
+    cfg_path = (
+        expand_path_str(cli_config)
+        or expand_path_str(os.environ.get("COWORK_SKILLS_CONFIG"))
+        or DEFAULT_SHARED_CONFIG
+    )
+    if _safe_is_file(cfg_path):
+        return load_json(cfg_path)
+    return {}
+
+
+def resolve_sibling_script(skill_name: str, rel_script: str, explicit: str | None = None) -> Path | None:
+    if explicit:
+        p = expand_path_str(explicit)
+        if _safe_is_file(p):
+            return p.resolve()
+    # 1. Sibling directory next to current skill (works across any AI client root)
+    sibling = Path(__file__).resolve().parents[2] / skill_name / rel_script
+    if _safe_is_file(sibling):
+        return sibling.resolve()
+    # 2. Well-known skill roots
+    for root in SKILL_ROOT_CANDIDATES:
+        cand = root / skill_name / rel_script
+        if _safe_is_file(cand):
+            return cand.resolve()
+    return None
+
+
+def resolve_tool_paths(cli_config: str | None = None) -> dict[str, Path | None]:
+    explicit_cfg_given = bool(cli_config or os.environ.get("COWORK_SKILLS_CONFIG"))
+    cfg = load_shared_env_config(cli_config)
+    tools = cfg.get("tools") if isinstance(cfg.get("tools"), dict) else {}
+    kos_root = expand_path_str(cfg.get("kos_repo_root"))
+    if not kos_root and not explicit_cfg_given:
+        kos_root = _detect_cwd_kos_root()
+
+    data_json = expand_path_str(tools.get("data_json_dir"))
+    if not data_json and kos_root:
+        data_json = kos_root / "exam_questions" / "data-json"
+
+    score_engine = expand_path_str(tools.get("score_engine_dir"))
+    if not score_engine and kos_root:
+        score_engine = kos_root / "cowork_tools_separation" / "cowork_scorer" / "score_engine"
+
+    tracekit = resolve_sibling_script(
+        "cowork-trace-analysis",
+        "scripts/tracekit.py",
+        explicit=tools.get("tracekit_path"),
+    )
+    return {
+        "data_json": data_json,
+        "score_engine": score_engine,
+        "tracekit": tracekit,
+    }
+
+
+def validate_selections_schema(sel_obj: Any, expected_turns: int | None) -> list[str]:
+    """Aligned with cowork_runner/runner/exam_cowork/document_selection.py."""
+    errs: list[str] = []
+    if not isinstance(sel_obj, list):
+        return ["runner_files/Selections.json 必须是 JSON 数组（与每轮指令一一对应）"]
+    if expected_turns is not None and len(sel_obj) != expected_turns:
+        errs.append(f"runner_files/Selections.json 长度 ({len(sel_obj)}) 与指令轮数 ({expected_turns}) 不一致")
+    for idx, item in enumerate(sel_obj, 1):
+        if item is None:
+            continue
+        if not isinstance(item, dict):
+            errs.append(f"Selections.json 第 {idx} 项必须为 null 或对象")
+            continue
+        kind = item.get("kind")
+        if kind not in VALID_SELECTION_KINDS:
+            errs.append(f"Selections.json 第 {idx} 项 kind 无效: {kind!r} (允许: all|paragraphs|cell)")
+            continue
+        if kind == "paragraphs":
+            s, e = item.get("start"), item.get("end")
+            if isinstance(s, bool) or isinstance(e, bool) or not isinstance(s, int) or not isinstance(e, int) or s < 1 or e < s:
+                errs.append(f"Selections.json 第 {idx} 项 paragraphs 需要合法正整数 start <= end")
+        elif kind == "cell":
+            r, c, t = item.get("row"), item.get("column"), item.get("table")
+            if any(isinstance(v, bool) or not isinstance(v, int) or v < 1 for v in (r, c, t)):
+                errs.append(f"Selections.json 第 {idx} 项 cell 必须显式提供正整数 row/column/table")
+    return errs
+
+
+def load_tracekit_module(tracekit_path: Path | None):
+    if tracekit_path is None or not tracekit_path.is_file():
+        raise EvalkitError(
+            "找不到上游 tracekit.py；请安装 cowork-trace-analysis，或在 "
+            f"{DEFAULT_SHARED_CONFIG} 中配置 tools.tracekit_path，或传入 --tracekit"
+        )
     spec = importlib.util.spec_from_file_location("cowork_tracekit", tracekit_path)
     if spec is None or spec.loader is None:
         raise EvalkitError(f"无法加载 tracekit.py: {tracekit_path}")
@@ -154,7 +286,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
     trace_dir = Path(args.trace_dir).resolve()
     if not trace_dir.is_dir():
         raise EvalkitError(f"trace 目录不存在: {trace_dir}")
-    tk = load_tracekit_module(Path(args.tracekit))
+    resolved = resolve_tool_paths(args.config)
+    tk_path = expand_path_str(args.tracekit) if args.tracekit else resolved["tracekit"]
+    tk = load_tracekit_module(tk_path)
 
     tids: list[str] = []
     if args.tid:
@@ -716,7 +850,8 @@ class DataJsonGraph:
 def evaluate_scoring_xml(
     xml_path: Path,
     expected_file: str | None = None,
-    data_json_dir: Path = DEFAULT_DATA_JSON,
+    data_json_dir: Path | None = None,
+    allow_missing_data_json: bool = False,
 ) -> tuple[list[str], list[str], dict[str, Any]]:
     errors: list[str] = []
     warnings: list[str] = []
@@ -745,9 +880,16 @@ def evaluate_scoring_xml(
     if expected_file and expected_file not in file_names:
         errors.append(f"<ScorePointGroup FileName>={file_names} 不包含期望样张 {expected_file!r}")
 
-    graph = DataJsonGraph(data_json_dir)
-    if not graph.loaded:
-        warnings.append(f"未找到 data-json ({data_json_dir})，跳过 OpenXML 类图跳点校验")
+    graph = DataJsonGraph(data_json_dir) if data_json_dir else DataJsonGraph(Path("__missing_data_json__"))
+    if not graph.loaded and not local_engine:
+        msg = (
+            f"未找到 data-json ({data_json_dir})，无法校验 OpenXML 路径合法性；"
+            f"请在 {DEFAULT_SHARED_CONFIG} 配置 kos_repo_root / tools.data_json_dir，或传入 --data-json"
+        )
+        if allow_missing_data_json:
+            warnings.append(msg + "（已显式 --allow-missing-data-json 跳过）")
+        else:
+            errors.append(msg)
 
     mrg_list = root.findall(".//MarkRuleGroup")
     summary["point_count"] = len(mrg_list)
@@ -788,10 +930,13 @@ def evaluate_scoring_xml(
 
 
 def cmd_check_path(args: argparse.Namespace) -> int:
+    resolved = resolve_tool_paths(args.config)
+    dj_dir = expand_path_str(args.data_json) if args.data_json else resolved["data_json"]
     errors, warnings, summary = evaluate_scoring_xml(
         Path(args.xml_file),
         expected_file=args.expected_file,
-        data_json_dir=Path(args.data_json),
+        data_json_dir=dj_dir,
+        allow_missing_data_json=args.allow_missing_data_json,
     )
     print(
         f"Scoring.xml check: files={summary['file_names']} | points={summary['point_count']} | "
@@ -826,11 +971,21 @@ def parse_extra_negative(item: str) -> tuple[str, Path]:
 
 def cmd_calibrate(args: argparse.Namespace) -> int:
     xml_path = Path(args.xml).resolve()
-    score_engine_root = Path(args.score_engine).resolve()
-    if not score_engine_root.is_dir():
-        raise EvalkitError(f"找不到 word_score 引擎目录: {score_engine_root}")
+    resolved = resolve_tool_paths(args.config)
+    se_path = expand_path_str(args.score_engine) if args.score_engine else resolved["score_engine"]
+    dj_dir = expand_path_str(args.data_json) if args.data_json else resolved["data_json"]
+    if not se_path or not se_path.is_dir():
+        raise EvalkitError(
+            f"找不到 word_score 引擎目录 ({se_path})；请在 {DEFAULT_SHARED_CONFIG} 配置 "
+            "kos_repo_root / tools.score_engine_dir，或传入 --score-engine"
+        )
+    score_engine_root = se_path.resolve()
 
-    path_errs, _, summary = evaluate_scoring_xml(xml_path, data_json_dir=Path(args.data_json))
+    path_errs, _, summary = evaluate_scoring_xml(
+        xml_path,
+        data_json_dir=dj_dir,
+        allow_missing_data_json=args.allow_missing_data_json,
+    )
     if path_errs:
         raise EvalkitError("Scoring.xml 未通过静态检查，终止校准:\n  - " + "\n  - ".join(path_errs))
 
@@ -975,9 +1130,11 @@ def cmd_verify_bundle(args: argparse.Namespace) -> int:
     meta: dict[str, Any] = {}
     if meta_path.is_file():
         meta = load_json(meta_path)
-        for req_k in ("source_session_id", "scenario", "file_to_open", "expected_files"):
+        for req_k in ("source_session_id", "kind", "app_type", "scenario", "file_to_open", "expected_files"):
             if not meta.get(req_k):
                 errors.append(f"case_meta.json 缺少必填字段: {req_k}")
+        if meta.get("app_type") and str(meta["app_type"]).upper() not in VALID_APP_TYPES:
+            errors.append(f"case_meta.json app_type 无效: {meta['app_type']!r} (允许: WPS|ET|WPP|PDF)")
         if not isinstance(meta.get("expected_files"), list) or not all(
             isinstance(x, str) and x.strip() for x in meta.get("expected_files", [])
         ):
@@ -992,7 +1149,13 @@ def cmd_verify_bundle(args: argparse.Namespace) -> int:
     if file_to_open and expected_files and file_to_open not in expected_files:
         errors.append(f"case_meta.json 中 expected_files={expected_files} 未包含 file_to_open={file_to_open!r}")
 
-    # 1. Isolation & file completeness on runner_files/
+    # 1. Query check first so turn count is available for Selections.json & input_attachments
+    q_errs, q_warns, q_ops = evaluate_query_file(runner_dir / "ExamRequirements.txt")
+    errors.extend(q_errs)
+    warnings.extend(q_warns)
+    turn_count = len(q_ops) if q_ops else None
+
+    # 2. Isolation & file completeness on runner_files/
     if runner_dir.is_dir():
         for p in runner_dir.rglob("*"):
             if p.is_file() and p.name.lower().startswith("scoring"):
@@ -1002,26 +1165,47 @@ def cmd_verify_bundle(args: argparse.Namespace) -> int:
         for ef in expected_files:
             if isinstance(ef, str) and ef not in output_files and not (runner_dir / ef).is_file():
                 errors.append(f"runner_files/ 缺少 expected_files 中的初始文件: {ef}")
+
+        # Validate declared input_attachments
+        att_list = meta.get("input_attachments")
+        if att_list is not None:
+            if not isinstance(att_list, list):
+                errors.append("case_meta.json 的 input_attachments 必须是列表")
+            else:
+                for idx_a, att in enumerate(att_list, 1):
+                    if not isinstance(att, dict) or not att.get("file"):
+                        errors.append(f"case_meta.json input_attachments[{idx_a}] 缺少 file 字段")
+                        continue
+                    fname = str(att["file"])
+                    if Path(fname).name != fname or ":" in fname or fname.lower().startswith("scoring"):
+                        errors.append(f"case_meta.json input_attachments[{idx_a}] 文件名非法: {fname!r}")
+                    if fname == file_to_open or fname in output_files:
+                        errors.append(f"case_meta.json input_attachments[{idx_a}] 与主样张或输出文件重名: {fname!r}")
+                    if att.get("status") != "ready":
+                        errors.append(f"case_meta.json input_attachments[{idx_a}] 必须设置 status='ready'，实际: {att.get('status')!r}")
+                    if not (runner_dir / fname).is_file():
+                        errors.append(f"runner_files/ 缺少声明的附件文件: {fname}")
+                    bt = att.get("before_turn", 1)
+                    if isinstance(bt, bool) or not isinstance(bt, int) or bt < 1 or (turn_count and bt > turn_count):
+                        errors.append(f"case_meta.json input_attachments[{idx_a}] before_turn 无效: {bt!r}")
+
         sel_path = runner_dir / "Selections.json"
         if sel_path.is_file():
             try:
                 sel_obj = load_json(sel_path)
-                if not isinstance(sel_obj, (list, dict)):
-                    errors.append("runner_files/Selections.json 必须是 JSON 数组或对象")
+                errors.extend(validate_selections_schema(sel_obj, turn_count))
             except EvalkitError as exc:
                 errors.append(f"runner_files/Selections.json 非法: {exc}")
 
-    # 2. Query check
-    q_errs, q_warns, _ = evaluate_query_file(runner_dir / "ExamRequirements.txt")
-    errors.extend(q_errs)
-    warnings.extend(q_warns)
-
     # 3. Scoring.xml check
+    resolved = resolve_tool_paths(args.config)
+    dj_dir = expand_path_str(args.data_json) if args.data_json else resolved["data_json"]
     xml_path = scorer_dir / "Scoring.xml"
     x_errs, x_warns, x_sum = evaluate_scoring_xml(
         xml_path,
         expected_file=file_to_open or None,
-        data_json_dir=Path(args.data_json),
+        data_json_dir=dj_dir,
+        allow_missing_data_json=args.allow_missing_data_json,
     )
     errors.extend(x_errs)
     warnings.extend(x_warns)
@@ -1056,6 +1240,15 @@ def cmd_verify_bundle(args: argparse.Namespace) -> int:
                 errors.append("calibration_report.json 缺少 baseline.sha256，请重跑 calibrate")
             elif b_hash != sha256_file(baseline_file):
                 errors.append("runner_files 主样张在校准后被修改（baseline.sha256 不一致），必须重跑 calibrate")
+
+        for cal_state, cal_fname in (("golden", "golden.docx"), ("negative", "negative.docx")):
+            cal_f = cal_dir / cal_fname
+            if cal_f.is_file() and cal_state in states:
+                c_hash = states[cal_state].get("sha256")
+                if not c_hash:
+                    errors.append(f"calibration_report.json 缺少 {cal_state}.sha256，请重跑 calibrate")
+                elif c_hash != sha256_file(cal_f):
+                    errors.append(f"calibration/{cal_fname} 在校准后被修改（{cal_state}.sha256 不一致），必须重跑 calibrate")
 
         if "golden" in states:
             g = states["golden"]
@@ -1107,7 +1300,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ex.add_argument("--sid")
     p_ex.add_argument("--tid")
     p_ex.add_argument("--out")
-    p_ex.add_argument("--tracekit", default=str(DEFAULT_TRACEKIT))
+    p_ex.add_argument("--tracekit", default=None)
+    p_ex.add_argument("--config", default=None, help="Path to shared cowork-skills env.local.json")
 
     p_cq = sub.add_parser("check-query", help="Validate ExamRequirements.txt turns and desensitization")
     p_cq.add_argument("query_file")
@@ -1117,7 +1311,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_cp = sub.add_parser("check-path", help="Validate Scoring.xml syntax, FullScore=100, and data-json paths")
     p_cp.add_argument("xml_file")
     p_cp.add_argument("--expected-file")
-    p_cp.add_argument("--data-json", default=str(DEFAULT_DATA_JSON))
+    p_cp.add_argument("--data-json", default=None)
+    p_cp.add_argument("--config", default=None)
+    p_cp.add_argument("--allow-missing-data-json", action="store_true")
 
     p_cal = sub.add_parser("calibrate", help="Run three-state calibration via local word_score engine")
     p_cal.add_argument("--xml", required=True)
@@ -1128,12 +1324,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_cal.add_argument("--out")
     p_cal.add_argument("--max-baseline-score", type=float, default=50.0)
     p_cal.add_argument("--max-negative-score", type=float, default=85.0)
-    p_cal.add_argument("--score-engine", default=str(DEFAULT_SCORE_ENGINE))
-    p_cal.add_argument("--data-json", default=str(DEFAULT_DATA_JSON))
+    p_cal.add_argument("--score-engine", default=None)
+    p_cal.add_argument("--data-json", default=None)
+    p_cal.add_argument("--config", default=None)
+    p_cal.add_argument("--allow-missing-data-json", action="store_true")
 
     p_vb = sub.add_parser("verify-bundle", help="Audit standalone reproduction bundle completeness")
     p_vb.add_argument("bundle_dir")
-    p_vb.add_argument("--data-json", default=str(DEFAULT_DATA_JSON))
+    p_vb.add_argument("--data-json", default=None)
+    p_vb.add_argument("--config", default=None)
+    p_vb.add_argument("--allow-missing-data-json", action="store_true")
 
     return p
 

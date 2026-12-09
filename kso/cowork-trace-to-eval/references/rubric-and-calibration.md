@@ -3,7 +3,7 @@
 ## 1. OpenXML `PathValue` 评分标准（`scorer_files/Scoring.xml`）
 
 ### 1.1 路径必须以 `data-json` 为准（严禁编造）
-官方导航图位于 `E:\repository\kos\wps_kos\exam_questions\data-json\`：
+`data-json` 导航图路径从共享配置 `%USERPROFILE%\.config\cowork-skills\env.local.json`（`kos_repo_root` 自动派生或 `tools.data_json_dir`）解析，也可用 `--data-json` 覆盖；缺失时 `check-path` / `verify-bundle` 默认报错（fail-loud），仅显式 `--allow-missing-data-json` 才降级跳过。
 - `wps/DocumentFormat.OpenXml.Wordprocessing.<Class>.json` 中有效键为 **`data`**（属性表）与 **`supportedFunction`**（方法表，如 `FindParagraph`、`FindText`、`AllCells`）。
 - 常用已验证路径模式：
   - 表格维度：`Tables.Count`、`Tables.Item(2).Rows.Count`、`Tables.Item(2).Rows.Item(703).Cells.Item(9).Text`

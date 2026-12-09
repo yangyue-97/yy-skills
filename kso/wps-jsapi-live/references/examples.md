@@ -1,6 +1,6 @@
 # 常用片段
 
-直接 `python wps_live.py eval --file xxx.js`，或 `--code` 内联。
+直接 `python -X utf8 $WL eval --file xxx.js --expect-doc "<文档名>"`（可加 `--out evidence.json` 落盘结构化结果），或 `--code` 内联。
 
 ## 读文档概况
 

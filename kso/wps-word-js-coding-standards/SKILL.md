@@ -2,9 +2,10 @@
 name: wps-word-js-coding-standards
 description: >
   Enforces WPS Word (文字) JavaScript coding standards and performance rules
-  when writing or rewriting JSAPI scripts or kwpsapiex advanced API code.
-  Caches expensive collection properties such as Paragraphs.Count outside loops,
-  splits Agent IIFE script rules from product-library (wps.js) rules.
+  for writing/rewriting JSAPI scripts or kwpsapiex advanced API code.
+  Caches expensive collection properties outside loops; uses Item(1)+Next()
+  instead of Paragraphs.Item(i) for sequential traversal (O(N²) trap).
+  Splits Agent IIFE rules from product-library rules.
   Use when writing/editing WPS Word JSAPI, client_execute_wps_jsapi_v8 scripts,
   kwpsapiex/wps.js/wpsapiex.js, paragraph/Range traversal, or JSAPI performance.
 ---
@@ -36,8 +37,9 @@ description: >
 | P6 | 同一脚本避免多次全量段落扫描；能 Range/Find 定位则不用全表扫 | 强制 |
 | P7 | 同一对象多属性：先存局部变量，避免重复 `Item`/`Range` 往返 | 强制 |
 | P8 | 能用 Range/Find/高级 API 批量完成时，避免无意义逐段等价操作 | 建议 |
+| P9 | 顺序遍历先取 `Item(1)`，循环内用 `Next()` 推进；禁止 `paras.Item(i)` | 强制 |
 
-### 坏 → 好（P1 + P2）
+### 坏 → 好（P1 + P2 + P9）
 
 坏：
 
@@ -52,10 +54,23 @@ for (var i = 1; i <= doc.Paragraphs.Count; i++) {
 ```javascript
 var paras = doc.Paragraphs;
 var n = paras.Count;
-for (var i = 1; i <= n; i++) {
-  var t = paras.Item(i).Range.Text;
+if (n > 0) {
+  var p = paras.Item(1);
+  for (var i = 1; i <= n; i++) {
+    var t = p.Range.Text;
+    if (i < n) p = p.Next();
+  }
 }
 ```
+
+### P9：为什么不能循环 `Item(i)`
+
+WPS Word 的 `Paragraphs.Item(i)` 不是常量成本随机访问，而是按索引从头推进；成本随 i 增大，循环中逐项 `Item(i)` 会退化为 O(N²)。实测万段文档（约 1.37 万段、1983 个标题）旧实现耗时约 83 秒，改为 `Item(1)` + `Next()` 后同类读取约 0.9 秒。
+
+- 顺序遍历统一写法：先 `var p = paras.Item(1)`，循环体末尾 `if (i < n) p = p.Next()`。
+- 只有确实要随机访问第 i 项时才用 `Item(i)`；能顺序走就不在循环里用 `Item(i)`。
+- 最后一轮不要再调用 `Next()`。
+- 其它提供 `Next()` 的集合按同样思路实现，并以实测为准。
 
 ## 3. Agent 脚本必守
 
@@ -74,7 +89,7 @@ for (var i = 1; i <= n; i++) {
 
 - **允许** JSDoc、注释、与现有封装一致的内部错误处理
 - 保持返回信封：`{ok, message, data}`（与仓库现有函数一致）
-- 集合索引从 **1** 开始；遍历必须遵守 §2
+- 集合索引从 **1** 开始；遍历必须遵守 §2，顺序遍历用 `Item(1)` + `Next()`（见 P9）
 - **不要求**外层 `JSON.stringify` IIFE
 - 新代码风格对齐同文件邻近函数（参数校验、命名、返回结构）
 
@@ -82,5 +97,6 @@ for (var i = 1; i <= n; i++) {
 
 - [ ] 循环条件/体内无重复 `.Count`、无重复取同一集合
 - [ ] 已缓存 `doc` 与集合引用
+- [ ] 顺序遍历使用 `Item(1)` + `Next()`，循环内无 `paras.Item(i)`；随机访问才用 `Item(i)`（P9）
 - [ ] 结构变更后 Count/索引策略正确（重取或倒序）
 - [ ] 已按场景遵守 §3 或 §4（未把 Agent 禁注释套到产品库）

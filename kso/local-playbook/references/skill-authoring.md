@@ -34,6 +34,7 @@ E:\yy-skills\kso            真实目录 + git 仓库：手写技能的唯一源
 - 主 `SKILL.md` 只放：frontmatter + 任务→参考文件索引表 + 少量铁律；一个技能注入目录的只有这一段，控制 token
 - 细节放 `references/<主题>.md`，agent 按需读取；文件名用英文 kebab-case
 - 大而全的"本机手册"类内容一律并入 `local-playbook`，不要另起零散技能
+- 设计或压缩技能时，关于入口选择、可组合示例和删减验证，参见 `design-guardrails` 的 `references/agent-surface-and-skill.md`
 
 ## 格式红线（违反则至少一家加载不了）
 
